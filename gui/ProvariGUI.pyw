@@ -1,0 +1,3337 @@
+#!/usr/bin/env python3
+"""
+Provari Solver - a point-and-click front end for provari, the Atomic chess
+forced-win prover (https://github.com/aiorla/provari).
+
+Set up a position on the board (or paste a FEN), press Solve, and provari
+searches for a forced win. Wins are saved as proof files you can verify
+and explore from the same window.
+
+Needs only Python 3 with Tkinter (included with the python.org installer).
+Look: the Sun Valley ttk theme by rdbende (MIT, in ./theme, recoloured), the
+cburnett chess pieces (GPLv2+, in ./pieces). Rules: python-chess (GPL-3.0+, in ./lib).
+Styled after solvedchess.com.
+"""
+
+import codecs
+import datetime
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, filedialog, messagebox
+
+# python-chess (GPL-3.0+) ships in ./lib and supplies the Atomic chess rules.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import chess  # noqa: E402
+import chess.variant  # noqa: E402
+
+APP_NAME = "Provari Solver"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PARENT_DIR = os.path.dirname(APP_DIR)
+SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+HISTORY_FILE = os.path.join(APP_DIR, "history.json")
+PROOFS_DIR = os.path.join(APP_DIR, "Proofs")
+PIECES_DIR = os.path.join(APP_DIR, "pieces")
+THEME_FILE = os.path.join(APP_DIR, "theme", "sv.tcl")
+GAME_FILE = os.path.join(APP_DIR, "game.json")
+CACHE_DIR = os.path.join(APP_DIR, "cache")
+IS_WIN = os.name == "nt"
+EXE_NAME = "provari.exe" if IS_WIN else "provari"
+TB_SEP = ";" if IS_WIN else ":"
+# provari has no "unlimited" setting, so "No time limit" passes a budget of ~16 weeks:
+# the search ends when it finds a win, proves there is none, fills its memory, or you press Stop.
+UNLIMITED_SECONDS = 10_000_000
+START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+UI_FONT, MONO_FONT, PIECE_FONT = "Segoe UI", "Consolas", "Segoe UI Symbol"
+if not IS_WIN:
+    UI_FONT, MONO_FONT, PIECE_FONT = "DejaVu Sans", "DejaVu Sans Mono", "DejaVu Sans"
+
+# Glyph fallback, used only if the piece images are missing.
+FILLED = {"k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
+OUTLINE = {"k": "♔", "q": "♕", "r": "♖", "b": "♗", "n": "♘", "p": "♙"}
+PIECE_NAMES = {"k": "King", "q": "Queen", "r": "Rook", "b": "Bishop", "n": "Knight", "p": "Pawn"}
+
+BOARD_THEMES = {
+    # name: (light squares, dark squares)
+    "Solved": ("#e9d3c1", "#b96b58"),
+    "Green": ("#ebecd0", "#779556"),
+    "Blue": ("#dee3e6", "#8ca2ad"),
+    "Brown": ("#f0d9b5", "#b58863"),
+}
+
+# Colours of the plain-Tk parts (the ttk parts come from the recoloured Sun Valley theme).
+PALETTES = {
+    "dark": {
+        "bg": "#0f1113", "panel": "#181a1d", "fg": "#edf0f4", "muted": "#a2a4a8", "text_bg": "#15171a",
+        "text_fg": "#e6e8ec", "cmd": "#7f8184", "err": "#ff9b87", "good": "#c2ec9f", "head": "#ffc0a8",
+        "sel": "#5a3328", "accent": "#f37d65", "soft_bg": "#442a24", "soft_fg": "#ffc0a8",
+        "banner": {"info": ("#181a1d", "#edf0f4", "#323437"), "win": ("#17261a", "#c2ec9f", "#7fbf55"),
+                   "lose": ("#341b19", "#ffb4a8", "#e5534b"), "warn": ("#2f2618", "#f3c969", "#d9a33a"),
+                   "run": ("#2a1c18", "#ffc0a8", "#f37d65")},
+    },
+    "light": {
+        "bg": "#fafafa", "panel": "#ffffff", "fg": "#1c1c1c", "muted": "#6b6b6b", "text_bg": "#ffffff",
+        "text_fg": "#1c1c1c", "cmd": "#8a8a8a", "err": "#c42b1c", "good": "#0f7b0f", "head": "#b4432c",
+        "sel": "#f6c9bb", "accent": "#d6583e", "soft_bg": "#fbe1d9", "soft_fg": "#8a2f1c",
+        "banner": {"info": ("#f0f0f0", "#222222", "#bdbdbd"), "win": ("#dff6dd", "#0e5a0e", "#107c10"),
+                   "lose": ("#fde7e9", "#a4262c", "#c42b1c"), "warn": ("#fff4ce", "#6b4d00", "#c19c00"),
+                   "run": ("#fbe9e3", "#8a2f1c", "#d6583e")},
+    },
+}
+
+STATUS_RE = re.compile(r"^\s*\d+(\.\d+)?\s*(ms|s|m|h)\b.*\bnodes\b")
+SAN_RE = re.compile(r"^(O-O(-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](=[QRBN])?)[+#]?$")
+UCI_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+# --------------------------------------------------------------------------- FEN
+
+def parse_fen(fen):
+    """Return (board[64], side, castling, ep, halfmove, fullmove). Square 0 = a8."""
+    parts = fen.strip().split()
+    if not parts:
+        raise ValueError("The FEN is empty.")
+    rows = parts[0].split("/")
+    if len(rows) != 8:
+        raise ValueError("The board part of a FEN needs 8 ranks separated by '/'.")
+    board = []
+    for row in rows:
+        squares = []
+        for ch in row:
+            if ch.isdigit():
+                squares.extend([None] * int(ch))
+            elif ch.lower() in FILLED:
+                squares.append(ch)
+            else:
+                raise ValueError(f"Unknown piece letter '{ch}' in the FEN.")
+        if len(squares) != 8:
+            raise ValueError(f"The rank '{row}' does not have 8 squares.")
+        board.extend(squares)
+    side = parts[1] if len(parts) > 1 else "w"
+    if side not in ("w", "b"):
+        raise ValueError("The side to move must be 'w' or 'b'.")
+    castling = parts[2] if len(parts) > 2 else "-"
+    ep = parts[3] if len(parts) > 3 else "-"
+    half = parts[4] if len(parts) > 4 else "0"
+    full = parts[5] if len(parts) > 5 else "1"
+    return board, side, castling, ep, half, full
+
+
+def board_to_placement(board):
+    rows = []
+    for r in range(8):
+        row, empty = "", 0
+        for c in range(8):
+            p = board[r * 8 + c]
+            if p is None:
+                empty += 1
+            else:
+                if empty:
+                    row += str(empty)
+                    empty = 0
+                row += p
+        if empty:
+            row += str(empty)
+        rows.append(row)
+    return "/".join(rows)
+
+
+def sq_name(i):
+    return "abcdefgh"[i % 8] + str(8 - i // 8)
+
+
+# --------------------------------------------------------------------- utilities
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def walk_limited(root, max_depth):
+    root = os.path.abspath(root)
+    base = root.rstrip(os.sep).count(os.sep)
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = dirpath.rstrip(os.sep).count(os.sep) - base
+        if depth >= max_depth:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("__pycache__", "Proofs")]
+        yield dirpath, filenames
+
+
+def find_provari():
+    found = []
+    for root in (APP_DIR, PARENT_DIR):
+        for dirpath, filenames in walk_limited(root, 4):
+            if EXE_NAME in filenames:
+                found.append(os.path.join(dirpath, EXE_NAME))
+    found = sorted(set(found), reverse=True)  # newest version folder name sorts last -> first
+    return found[0] if found else ""
+
+
+def find_tablebases():
+    dirs = []
+    for root in (APP_DIR, PARENT_DIR):
+        for dirpath, filenames in walk_limited(root, 3):
+            if any(f.lower().endswith(".atbw") for f in filenames):
+                dirs.append(os.path.abspath(dirpath))
+    return TB_SEP.join(sorted(set(dirs)))
+
+
+def open_in_explorer(path):
+    try:
+        if IS_WIN:
+            os.startfile(path)  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        messagebox.showerror(APP_NAME, f"Could not open {path}:\n{e}")
+
+
+# ------------------------------------------------------------------ process run
+
+class Runner:
+    """Runs one provari command at a time; reports lines through a queue."""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.proc = None
+        self.stopped = False
+
+    @property
+    def busy(self):
+        return self.proc is not None
+
+    def start(self, args, tag):
+        self.stopped = False
+        kw = {}
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW: no console pops up
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, cwd=APP_DIR, **kw)
+        proc = self.proc
+        t_out = threading.Thread(target=self._pump, args=(proc.stdout, "out"), daemon=True)
+        t_err = threading.Thread(target=self._pump, args=(proc.stderr, "err"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        def waiter():
+            rc = proc.wait()
+            t_out.join(2)
+            t_err.join(2)
+            self.q.put(("done", tag, rc))
+
+        threading.Thread(target=waiter, daemon=True).start()
+
+    def _pump(self, stream, kind):
+        dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buf = ""
+        while True:
+            try:
+                chunk = stream.read1(4096)
+            except Exception:
+                chunk = b""
+            if not chunk:
+                break
+            buf += dec.decode(chunk)
+            buf = self._split(buf, kind)
+            if buf and STATUS_RE.match(buf):
+                self.q.put(("status", kind, buf.strip()))  # show it now; it is re-sent when complete
+        buf += dec.decode(b"", final=True)
+        if buf.strip():
+            self._emit(buf, kind, "\n")
+
+    def _split(self, buf, kind):
+        i = 0
+        while True:
+            j_r, j_n = buf.find("\r", i), buf.find("\n", i)
+            cands = [j for j in (j_r, j_n) if j != -1]
+            if not cands:
+                break
+            j = min(cands)
+            if buf[j] == "\r":
+                if j + 1 >= len(buf):
+                    break  # wait to see whether \n follows
+                if buf[j + 1] == "\n":
+                    self._emit(buf[i:j], kind, "\n")
+                    i = j + 2
+                else:
+                    self._emit(buf[i:j], kind, "\r")
+                    i = j + 1
+            else:
+                self._emit(buf[i:j], kind, "\n")
+                i = j + 1
+        return buf[i:]
+
+    def _emit(self, text, kind, ending):
+        if ending == "\r" or STATUS_RE.match(text):
+            if text.strip():
+                self.q.put(("status", kind, text.strip()))
+        else:
+            self.q.put(("line", kind, text))
+
+    def stop(self):
+        if self.proc is not None:
+            self.stopped = True
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+
+
+
+# ----------------------------------------------------------------- hardware info
+
+class SysInfo:
+    """CPU and memory facts and live usage, without extra packages."""
+
+    def __init__(self):
+        self.logical = os.cpu_count() or 1
+        self.physical = self._physical_cores() or self.logical
+        self.cpu_name = self._cpu_name()
+        self._prev_times = None
+        self.cpu_busy = None  # smoothed fraction 0..1
+        self.sample()
+
+    # --- static facts
+    def _physical_cores(self):
+        try:
+            if IS_WIN:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                length = wintypes.DWORD(0)
+                k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(length))  # 0 = RelationProcessorCore
+                if not length.value:
+                    return None
+                buf = ctypes.create_string_buffer(length.value)
+                if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(length)):
+                    return None
+                raw, off, cores = buf.raw, 0, 0
+                while off + 8 <= length.value:
+                    size = int.from_bytes(raw[off + 4:off + 8], "little")
+                    if size <= 0:
+                        break
+                    cores += 1
+                    off += size
+                return cores or None
+            cores = set()
+            phys = core = None
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("physical id"):
+                        phys = line.split(":")[1].strip()
+                    elif line.startswith("core id"):
+                        core = line.split(":")[1].strip()
+                    elif not line.strip():
+                        if core is not None:
+                            cores.add((phys, core))
+                        phys = core = None
+            return len(cores) or None
+        except Exception:
+            return None
+
+    def _cpu_name(self):
+        try:
+            if IS_WIN:
+                import winreg
+                key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+                return " ".join(str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).split())
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        return " ".join(line.split(":", 1)[1].split())
+        except Exception:
+            pass
+        return "CPU"
+
+    # --- live usage
+    def memory(self):
+        """(total_mb, available_mb) or (None, None)."""
+        try:
+            if IS_WIN:
+                import ctypes
+                from ctypes import wintypes
+
+                class MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+                st = MEMORYSTATUSEX()
+                st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                    return st.ullTotalPhys / 2**20, st.ullAvailPhys / 2**20
+                return None, None
+            info = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":", 1)
+                    info[k] = int(v.split()[0]) / 1024
+            return info.get("MemTotal"), info.get("MemAvailable", info.get("MemFree"))
+        except Exception:
+            return None, None
+
+    def _cpu_times(self):
+        """(idle, total) cumulative ticks."""
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            idle, kern, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                return None
+
+            def v(ft):
+                return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+            return v(idle), v(kern) + v(user)  # kernel time includes idle time
+        with open("/proc/stat") as f:
+            parts = [int(x) for x in f.readline().split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        return idle, sum(parts[:8])
+
+    def sample(self):
+        """Update self.cpu_busy from the time since the last sample."""
+        try:
+            t = self._cpu_times()
+        except Exception:
+            t = None
+        if t and self._prev_times:
+            d_idle, d_total = t[0] - self._prev_times[0], t[1] - self._prev_times[1]
+            if d_total > 0:
+                busy = min(1.0, max(0.0, 1.0 - d_idle / d_total))
+                self.cpu_busy = busy if self.cpu_busy is None else 0.5 * self.cpu_busy + 0.5 * busy
+                self.cpu_now = busy
+        self._prev_times = t
+        return self.cpu_busy
+
+    # --- advice
+    def recommend(self, seconds, busy=None):
+        """Recommended (threads, memory_mb, explanation) for a search of `seconds` (None = no limit)."""
+        busy = self.cpu_busy if busy is None else busy
+        busy = 0.0 if busy is None else busy
+        cores = self.physical
+        # One thread per physical core (hyper-threads add little to this kind of search),
+        # leaving one core free on machines with 4+ cores so Windows stays responsive.
+        cap = cores - 1 if cores >= 4 else cores
+        free_cpus = self.logical * (1.0 - busy)
+        threads = max(1, min(cap, int(free_cpus + 0.25)))
+        why_threads = (f"{threads} thread{'s' if threads != 1 else ''}: one per physical core"
+                       + (", leaving one core for Windows" if cores >= 4 else ""))
+        if threads < cap:
+            why_threads += f" - fewer than usual because other programs are using about {busy:.0%} of the CPU"
+        why_threads += "."
+
+        total, avail = self.memory()
+        # provari's own default is ~192 MB for 10 s and ~1.5 GB for 60 s per thread (about 25 MB/s).
+        unlimited = seconds is None
+        need = float("inf") if unlimited else max(256.0, 25.6 * float(seconds)) * threads * 1.25
+        if total and avail and unlimited:
+            reserve = max(1536.0, 0.12 * total)
+            mem = cap_mb = max(256.0, min(avail - reserve, 0.5 * total))
+            why_mem = (f"{_gb(avail)} of {_gb(total)} RAM is free. With no time limit the search keeps going "
+                       f"until its memory is full, so it gets as much as can be spared without slowing the PC "
+                       f"down: {_gb(cap_mb)}. Close other programs first to give it more room.")
+        elif total and avail:
+            reserve = max(1536.0, 0.12 * total)        # keep room for Windows and your other programs
+            cap_mb = max(256.0, min(avail - reserve, 0.5 * total))
+            mem = min(need, cap_mb)
+            why_mem = (f"{_gb(avail)} of {_gb(total)} RAM is free. A {seconds:g} s search on {threads} "
+                       f"thread{'s' if threads != 1 else ''} can fill about {_gb(need)}")
+            if mem < need:
+                why_mem += (f"; {_gb(cap_mb)} is as much as can be spared without slowing the PC down. "
+                            "If a search stops because its memory is full, close other programs or "
+                            "shorten the time.")
+            else:
+                why_mem += ", which fits comfortably."
+        else:
+            mem = 4096 if unlimited else need
+            why_mem = "Could not read the memory size; using provari's usual amount for this time."
+        mem = max(256, int(mem // 256) * 256)
+        return threads, mem, why_threads + "\n" + why_mem
+
+
+def fmt_duration(sec):
+    sec = int(sec + 0.5)
+    h, rem = divmod(sec, 3600)
+    m, s_ = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s_:02d}" if h else (f"{m}:{s_:02d}" if m else f"{sec} s")
+
+
+def keep_awake(on):
+    """Stop Windows from sleeping while a search runs (the screen may still turn off)."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def _gb(mb):
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+
+
+# ------------------------------------------------------------------------ board
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(c)))) for c in rgb)
+
+
+def _rgb(hx):
+    hx = hx.lstrip("#")
+    return tuple(int(hx[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def blend(base, over, alpha):
+    """Colour of `over` (rgb tuple or hex) painted with `alpha` on top of `base`."""
+    b = _rgb(base) if isinstance(base, str) else base
+    o = _rgb(over) if isinstance(over, str) else over
+    return _hex(tuple(b[i] * (1 - alpha) + o[i] * alpha for i in range(3)))
+
+
+def to_chess_sq(i):
+    """Editor index (0 = a8) -> python-chess square (0 = a1)."""
+    r, c = divmod(i, 8)
+    return (7 - r) * 8 + c
+
+
+def from_chess_sq(s):
+    return (7 - s // 8) * 8 + s % 8
+
+
+class PieceImages:
+    """Piece pictures: pieces/<size>.png holds the 12 pieces (KQRBNPkqrbnp) side by side."""
+
+    ORDER = "KQRBNPkqrbnp"
+
+    def __init__(self):
+        try:
+            self.sizes = sorted(int(f[:-4]) for f in os.listdir(PIECES_DIR)
+                                if f.endswith(".png") and f[:-4].isdigit())
+        except OSError:
+            self.sizes = []
+        self.cache = {}
+
+    def get(self, size):
+        if not self.sizes:
+            return None
+        fit = [s for s in self.sizes if s <= size]
+        s = fit[-1] if fit else self.sizes[0]
+        if s not in self.cache:
+            try:
+                sheet = tk.PhotoImage(file=os.path.join(PIECES_DIR, f"{s}.png"))
+                imgs = {}
+                for k, p in enumerate(self.ORDER):
+                    img = tk.PhotoImage(width=s, height=s)
+                    img.tk.call(img, "copy", sheet, "-from", k * s, 0, (k + 1) * s, s)
+                    imgs[p] = img
+            except Exception:
+                return None
+            self.cache[s] = imgs
+        return self.cache[s]
+
+
+class Node:
+    """A position in a move tree: the move that led here, and the moves played from here
+    (children[0] is the main line, the rest are variations)."""
+
+    __slots__ = ("move", "san", "parent", "children", "fen", "turn_before", "number", "comment", "value")
+
+    def __init__(self, move=None, parent=None, san="", fen="", turn_before=True, number=1):
+        self.move, self.parent, self.san, self.fen = move, parent, san, fen
+        self.turn_before, self.number = turn_before, number  # who played the move, and its move number
+        self.children = []
+        self.comment = ""
+        self.value = None
+
+    def path(self):
+        out, n = [], self
+        while n.parent is not None:
+            out.append(n)
+            n = n.parent
+        return out[::-1]
+
+    def depth(self):
+        d, n = 0, self
+        while n.parent is not None:
+            d, n = d + 1, n.parent
+        return d
+
+
+class GameModel:
+    """The moves played on the board, as a tree: playing a different move from an earlier
+    position adds a variation instead of overwriting anything."""
+
+    def __init__(self, fen=START_FEN):
+        self.reset(fen)
+
+    def reset(self, fen):
+        b = chess.variant.AtomicBoard(fen)  # raises ValueError if unreadable
+        self.root = Node(fen=b.fen())
+        self.root_fen = self.root.fen
+        self.current = self.root
+
+    @property
+    def empty(self):
+        return not self.root.children
+
+    def board(self, node=None):
+        return chess.variant.AtomicBoard((node or self.current).fen)
+
+    def child(self, node, move):
+        for c in node.children:
+            if c.move == move:
+                return c
+        return None
+
+    def add(self, node, move):
+        """The child of `node` reached by `move`, created (as a new variation) if needed."""
+        c = self.child(node, move)
+        if c is None:
+            b = chess.variant.AtomicBoard(node.fen)
+            san, turn, number = b.san(move), b.turn, b.fullmove_number
+            b.push(move)
+            c = Node(move, node, san, b.fen(), turn, number)
+            node.children.append(c)
+        return c
+
+    def play(self, move):
+        self.current = self.add(self.current, move)
+
+    def back(self):
+        if self.current.parent is not None:
+            self.current = self.current.parent
+
+    def forward(self):
+        if self.current.children:
+            self.current = self.current.children[0]
+
+    def to_start(self):
+        self.current = self.root
+
+    def to_end(self):
+        while self.current.children:
+            self.current = self.current.children[0]
+
+    def sibling(self, d):
+        """Switch to the previous / next variation at this move."""
+        p = self.current.parent
+        if p is not None and len(p.children) > 1:
+            i = p.children.index(self.current)
+            self.current = p.children[(i + d) % len(p.children)]
+
+    def delete(self, node):
+        """Remove `node` and everything after it."""
+        if node.parent is None:
+            return
+        cur = self.current
+        while cur is not None and cur is not node:
+            cur = cur.parent
+        if cur is node:  # the current position goes with it: step back to where the variation starts
+            self.current = node.parent
+        node.parent.children.remove(node)
+
+    def promote(self, node):
+        """Make `node`'s line the main line, all the way back to the start."""
+        while node.parent is not None:
+            p = node.parent
+            p.children.remove(node)
+            p.children.insert(0, node)
+            node = p
+
+    def add_line(self, node, moves):
+        for m in moves:
+            node = self.add(node, m)
+        return node
+
+    # saving and loading
+    def to_json(self):
+        def enc(n):
+            return [n.move.uci(), [enc(c) for c in n.children]] if n.move else [None, [enc(c) for c in n.children]]
+        path = [n.parent.children.index(n) for n in self.current.path()]
+        return {"fen": self.root_fen, "tree": enc(self.root)[1], "current": path}
+
+    @classmethod
+    def from_json(cls, d):
+        g = cls(d.get("fen") or START_FEN)
+        stack = [(g.root, d.get("tree") or [])]
+        while stack:
+            node, kids = stack.pop()
+            for uci, sub in kids:
+                c = g.add(node, chess.Move.from_uci(uci))
+                stack.append((c, sub))
+        n = g.root
+        for i in d.get("current") or []:
+            if i < len(n.children):
+                n = n.children[i]
+        g.current = n
+        return g
+
+
+class LazyNode:
+    """A position in a proof read lazily from provari's PGN export: its moves, board and
+    'mate in N' are only worked out when the explorer looks at it."""
+
+    __slots__ = ("tree", "parent", "san", "cont", "comment", "turn_before", "number",
+                 "_children", "_move", "_fen", "_value")
+
+    def __init__(self, tree, parent, san, cont, comment, turn_before, number, fen=None):
+        self.tree, self.parent, self.san, self.cont, self.comment = tree, parent, san, cont, comment
+        self.turn_before, self.number = turn_before, number
+        self._children = self._move = self._value = None
+        self._fen = fen
+
+    def _resolve(self):
+        b = chess.variant.AtomicBoard(self.parent.fen)
+        self._move = b.parse_san(self.san)
+        b.push(self._move)
+        self._fen = b.fen()
+
+    @property
+    def move(self):
+        if self.parent is not None and self._move is None:
+            self._resolve()
+        return self._move
+
+    @property
+    def fen(self):
+        if self._fen is None:
+            self._resolve()
+        return self._fen
+
+    @property
+    def children(self):
+        if self._children is None:
+            b = chess.variant.AtomicBoard(self.fen)
+            self._children = [LazyNode(self.tree, self, san, cont, comment, b.turn, b.fullmove_number)
+                              for san, comment, cont in self.tree.read_moves(self.cont)]
+        return self._children
+
+    @property
+    def value(self):
+        """The attacker's moves still to come along the longest line from here."""
+        if self._value is None:
+            m = re.search(r"mate in (\d+)", self.comment or "")
+            if m:
+                self._value = int(m.group(1))
+            else:
+                att = self.tree.attacker
+                self._value = max(((1 if c.turn_before == att else 0) + c.value for c in self.children), default=0)
+        return self._value
+
+    def path(self):
+        out, n = [], self
+        while n.parent is not None:
+            out.append(n)
+            n = n.parent
+        return out[::-1]
+
+
+class LazyProof:
+    """provari's PGN export of a proof, opened without reading it all: one pass finds where every
+    bracketed variation ends, and moves are read from the file only for positions you visit."""
+
+    TOKEN = re.compile(rb"\s*(\{[^}]*\}|\(|\)|\$\d+|\d+\.+|[^\s(){}]+)")
+
+    def __init__(self, pgn_path, proof_path, progress=None):
+        import mmap
+        from array import array
+        from bisect import bisect_left
+        self._bisect = bisect_left
+        self.path = proof_path
+        self._file = open(pgn_path, "rb")
+        self.mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        head = self.mm[:8192].decode("utf-8", "replace")
+        m = re.search(r'\[FEN "([^"]+)"\]', head)
+        self.fen = chess.variant.AtomicBoard(m.group(1) if m else START_FEN).fen()
+        first = chess.variant.AtomicBoard(self.fen)
+        m = re.search(r"after which (White|Black) wins at once", head)
+        self.attacker = (m.group(1) == "White") if m else first.turn
+        # the move text starts after the last header line
+        start = 0
+        for hm in re.finditer(rb"^\[[^\]\n]*\]\s*$", self.mm[:8192], re.M):
+            start = hm.end()
+        # where each "(" closes: openings in file order, and the matching ")" for each
+        idx_path = pgn_path + ".idx"
+        self.opens, self.closes = array("q"), array("q")
+        if os.path.isfile(idx_path) and os.path.getmtime(idx_path) >= os.path.getmtime(pgn_path):
+            with open(idx_path, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                self.opens.fromfile(f, n)
+                self.closes.fromfile(f, n)
+        else:
+            # provari's comments ("mate in N", the intro) never contain brackets, so a plain scan is enough
+            stack, opens, closes, mm = [], self.opens, self.closes, self.mm
+            total = len(mm) or 1
+            o, c, k = mm.find(b"(", start), mm.find(b")", start), 0
+            while c != -1:
+                if o != -1 and o < c:
+                    stack.append(len(opens))
+                    opens.append(o)
+                    closes.append(-1)
+                    o = mm.find(b"(", o + 1)
+                else:
+                    if stack:
+                        closes[stack.pop()] = c
+                    c = mm.find(b")", c + 1)
+                k += 1
+                if progress and k % 400000 == 0:
+                    progress(c / total)
+            try:
+                with open(idx_path, "wb") as f:
+                    f.write(len(opens).to_bytes(8, "little"))
+                    opens.tofile(f)
+                    closes.tofile(f)
+            except OSError:
+                pass
+        self.root = LazyNode(self, None, "", start, "", not first.turn, first.fullmove_number, fen=self.fen)
+
+    def close(self):
+        try:
+            self.mm.close()
+            self._file.close()
+        except Exception:
+            pass
+
+    @property
+    def length(self):
+        return self.root.value
+
+    def _token(self, pos):
+        m = self.TOKEN.match(self.mm, pos)
+        if not m:
+            return None, len(self.mm), len(self.mm)
+        return m.group(1).decode("utf-8", "replace"), m.start(1), m.end()
+
+    def _skip_group(self, open_pos):
+        i = self._bisect(self.opens, open_pos)
+        return self.closes[i] + 1
+
+    def read_moves(self, pos):
+        """[(san, comment, continuation)] for the move at `pos` and the alternatives bracketed after it."""
+        while True:
+            tok, s, e = self._token(pos)
+            if tok is None or tok in (")", "1-0", "0-1", "1/2-1/2", "*"):
+                return []
+            if tok.startswith("{") or tok.startswith("$") or re.fullmatch(r"\d+\.+", tok):
+                pos = e
+                continue
+            if tok == "(":  # not expected here; skip it
+                pos = self._skip_group(s)
+                continue
+            break
+        san = re.sub(r"^\d+\.+", "", tok)
+        comment, sibs, p = "", [], e
+        while True:
+            tok, s, e = self._token(p)
+            if tok is None:
+                break
+            if tok.startswith("{"):
+                comment = (comment + " " + tok[1:-1].strip()).strip()
+                p = e
+            elif tok.startswith("$"):
+                p = e
+            elif tok == "(":
+                sibs.extend(self.read_moves(e))
+                p = self._skip_group(s)
+            else:
+                break
+        return [(san, comment, p)] + sibs
+
+
+class BoardView(ttk.Frame):
+    """The board. 'play' mode allows only legal Atomic moves; 'edit' mode moves anything anywhere."""
+
+    def __init__(self, master, sq, pieces, on_move, on_edit_change):
+        super().__init__(master)
+        self.sq = sq
+        self.on_move = on_move
+        self.on_edit_change = on_edit_change
+        self.mode = "play"
+        self.flipped = False
+        self.theme = BOARD_THEMES["Solved"]
+        self.bg = "#0f1113"
+        self.images = pieces.get(int(sq * 0.92))
+        # play mode state
+        self.cboard = chess.variant.AtomicBoard()
+        self.last_move = None
+        self.interactive = True
+        self.allowed = None
+        # edit mode state
+        self.edit_board = [None] * 64
+        self.tool = tk.StringVar(value="move")
+        # shared
+        self.selected = None      # editor index
+        self.drag_from = None
+        self._dragging = False
+        self.promo = None         # (from_idx, to_idx, [moves])
+
+        self.canvas = tk.Canvas(self, width=sq * 8, height=sq * 8, highlightthickness=0, bd=0, cursor="hand2")
+        self.canvas.pack()
+        self.canvas.bind("<ButtonPress-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._motion)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<Button-3>", self._right_click)
+        self.canvas.bind("<Button-2>", self._right_click)
+
+    # ---- appearance
+    def set_colors(self, name, bg):
+        self.theme = BOARD_THEMES.get(name, BOARD_THEMES["Solved"])
+        self.bg = bg
+        self.canvas.configure(bg=bg)
+        self.redraw()
+
+    def flip(self):
+        self.flipped = not self.flipped
+        self.redraw()
+
+    # ---- mode / content
+    def set_mode(self, mode):
+        self.mode = mode
+        self.selected = None
+        self.promo = None
+        self.redraw()
+
+    def show_position(self, board, last_move):
+        self.cboard = board
+        self.last_move = last_move
+        self.selected = None
+        self.promo = None
+        self.redraw()
+
+    def set_board(self, board):  # editor
+        self.edit_board = list(board)
+        self.selected = None
+        self.redraw()
+
+    # ---- geometry
+    def _xy_to_sq(self, x, y):
+        if x < 0 or y < 0:
+            return None
+        c, r = int(x // self.sq), int(y // self.sq)
+        if not (0 <= c < 8 and 0 <= r < 8):
+            return None
+        if self.flipped:
+            r, c = 7 - r, 7 - c
+        return r * 8 + c
+
+    def _sq_to_xy(self, i):
+        r, c = divmod(i, 8)
+        if self.flipped:
+            r, c = 7 - r, 7 - c
+        return c * self.sq, r * self.sq
+
+    def piece_at(self, i):
+        if self.mode == "edit":
+            return self.edit_board[i]
+        p = self.cboard.piece_at(to_chess_sq(i))
+        return p.symbol() if p else None
+
+    def _targets(self, i):
+        """Legal moves of the piece on editor square i (play mode)."""
+        frm = to_chess_sq(i)
+        moves = [m for m in self.cboard.legal_moves if m.from_square == frm]
+        if self.allowed is not None:  # proof explorer: the attacker may only play the proof's move
+            moves = [m for m in moves if m in self.allowed]
+        return moves
+
+    # ---- drawing
+    def redraw(self):
+        cv, sq = self.canvas, self.sq
+        light, dark = self.theme
+        cv.delete("all")
+        targets = {}
+        if self.mode == "play" and self.selected is not None:
+            for m in self._targets(self.selected):
+                targets[from_chess_sq(m.to_square)] = m
+        last = set()
+        if self.mode == "play" and self.last_move is not None:
+            last = {from_chess_sq(self.last_move.from_square), from_chess_sq(self.last_move.to_square)}
+        check_sq = None
+        if self.mode == "play" and self.cboard.is_check():
+            k = self.cboard.king(self.cboard.turn)
+            if k is not None:
+                check_sq = from_chess_sq(k)
+        coord_font = (UI_FONT, max(7, sq // 6), "bold")
+        for i in range(64):
+            x, y = self._sq_to_xy(i)
+            r, c = divmod(i, 8)
+            is_light = (r + c) % 2 == 0
+            base = light if is_light else dark
+            fill = base
+            if i in last:
+                fill = blend(base, (236, 202, 79), 0.40)
+            if i == self.selected:
+                fill = blend(base, (155, 199, 0), 0.42)
+            if i == check_sq:
+                fill = blend(base, (230, 40, 30), 0.55)
+            cv.create_rectangle(x, y, x + sq, y + sq, fill=fill, outline="")
+            ink = blend(dark if is_light else light, base, 0.15)
+            if y == 7 * sq:
+                cv.create_text(x + sq - 3, y + sq - 2, text="abcdefgh"[c], anchor="se", font=coord_font, fill=ink)
+            if x == 0:
+                cv.create_text(x + 3, y + 2, text=str(8 - r), anchor="nw", font=coord_font, fill=ink)
+            p = self.piece_at(i)
+            if p and not (self._dragging and i == self.drag_from):
+                self._draw_piece(x + sq / 2, y + sq / 2, p)
+            if i in targets:
+                dot = blend(fill, (0, 0, 0), 0.28)
+                if p:  # capture: ring
+                    w = max(3, sq // 12)
+                    cv.create_oval(x + w / 2 + 1, y + w / 2 + 1, x + sq - w / 2 - 1, y + sq - w / 2 - 1,
+                                   outline=dot, width=w)
+                else:
+                    rr = sq * 0.15
+                    cv.create_oval(x + sq / 2 - rr, y + sq / 2 - rr, x + sq / 2 + rr, y + sq / 2 + rr,
+                                   fill=dot, outline="")
+        self._round_corners()
+        if self.promo:
+            self._draw_promo()
+
+    def _round_corners(self):
+        """Mask the board's corners with the background colour so it looks rounded."""
+        cv, n = self.canvas, self.sq * 8
+        rad = max(6, int(self.sq * 0.16))
+        steps = 8
+        for cx, cy, sx, sy in ((0, 0, 1, 1), (n, 0, -1, 1), (0, n, 1, -1), (n, n, -1, -1)):
+            pts = [cx, cy]
+            for k in range(steps + 1):
+                a = math.pi / 2 * k / steps
+                pts += [cx + sx * (rad - rad * math.cos(a)), cy + sy * (rad - rad * math.sin(a))]
+            cv.create_polygon(*pts, fill=self.bg, outline=self.bg)
+
+    def _draw_piece(self, cx, cy, p, tag=None):
+        tags = (tag,) if tag else ()
+        if self.images:
+            return self.canvas.create_image(cx, cy, image=self.images[p], tags=tags)
+        f = (PIECE_FONT, int(self.sq * 0.62))
+        low = p.lower()
+        if p.isupper():
+            self.canvas.create_text(cx, cy, text=FILLED[low], font=f, fill="#ffffff", tags=tags)
+            return self.canvas.create_text(cx, cy, text=OUTLINE[low], font=f, fill="#000000", tags=tags)
+        return self.canvas.create_text(cx, cy, text=FILLED[low], font=f, fill="#000000", tags=tags)
+
+    def _promo_squares(self):
+        frm, to, moves = self.promo
+        x, y = self._sq_to_xy(to)
+        step = self.sq if y == 0 else -self.sq
+        return [(x, y + k * step, m) for k, m in enumerate(moves)]
+
+    def _draw_promo(self):
+        cv, sq = self.canvas, self.sq
+        cv.create_rectangle(0, 0, sq * 8, sq * 8, fill="#000000", stipple="gray50", outline="")
+        white = self.cboard.turn == chess.WHITE
+        for x, y, m in self._promo_squares():
+            cv.create_oval(x + 2, y + 2, x + sq - 2, y + sq - 2, fill="#e8e6e3", outline="#b0aaa4")
+            sym = chess.piece_symbol(m.promotion)
+            self._draw_piece(x + sq / 2, y + sq / 2, sym.upper() if white else sym)
+
+    # ---- mouse
+    def _press(self, e):
+        i = self._xy_to_sq(e.x, e.y)
+        if self.mode == "edit":
+            return self._edit_press(i)
+        if self.promo:
+            for x, y, m in self._promo_squares():
+                if x <= e.x < x + self.sq and y <= e.y < y + self.sq:
+                    self.promo = None
+                    self.selected = None
+                    self.on_move(m)
+                    return
+            self.promo = None
+            self.selected = None
+            self.redraw()
+            return
+        if i is None or not self.interactive:
+            return
+        if self.selected is not None and i != self.selected and self._try_move(self.selected, i):
+            return
+        p = self.cboard.piece_at(to_chess_sq(i))
+        if p and p.color == self.cboard.turn and self._targets(i):
+            self.selected = i
+            self.drag_from = i
+            self._dragging = False
+        else:
+            self.selected = None
+        self.redraw()
+
+    def _try_move(self, a, b):
+        cands = [m for m in self._targets(a) if m.to_square == to_chess_sq(b)]
+        if not cands:
+            return False
+        if len(cands) > 1 or cands[0].promotion:
+            order = [chess.QUEEN, chess.KNIGHT, chess.ROOK, chess.BISHOP]
+            cands.sort(key=lambda m: order.index(m.promotion) if m.promotion in order else 9)
+            self.promo = (a, b, cands)
+            self.redraw()
+            return True
+        self.selected = None
+        self.on_move(cands[0])
+        return True
+
+    def _motion(self, e):
+        if self.drag_from is None:
+            return
+        if self.mode == "edit" and self.tool.get() != "move":
+            return
+        if not self._dragging:
+            self._dragging = True
+            self.redraw()
+            self._draw_piece(e.x, e.y, self.piece_at(self.drag_from), tag="drag")
+        else:
+            self.canvas.coords("drag", e.x, e.y)
+            self.canvas.tag_raise("drag")
+
+    def _release(self, e):
+        if self.drag_from is None:
+            return
+        i = self._xy_to_sq(e.x, e.y)
+        src, dragging = self.drag_from, self._dragging
+        self.drag_from = None
+        self._dragging = False
+        if self.mode == "edit":
+            return self._edit_release(src, i, dragging)
+        if dragging and i is not None and i != src and self._try_move(src, i):
+            return
+        if dragging and i != src:
+            self.selected = None
+        self.redraw()
+
+    def _right_click(self, e):
+        i = self._xy_to_sq(e.x, e.y)
+        if self.mode == "edit" and i is not None:
+            self.selected = None
+            self.set_square(i, None)
+        elif self.mode == "play":
+            self.selected = None
+            self.promo = None
+            self.redraw()
+
+    # ---- editor
+    def _edit_press(self, i):
+        if i is None:
+            return
+        tool = self.tool.get()
+        if tool == "erase":
+            self.set_square(i, None)
+            return
+        if tool != "move":
+            self.set_square(i, None if self.edit_board[i] == tool else tool)
+            return
+        if self.selected is not None and i != self.selected:
+            self._edit_move(self.selected, i)
+            return
+        if self.edit_board[i]:
+            self.selected = i
+            self.drag_from = i
+            self._dragging = False
+        else:
+            self.selected = None
+        self.redraw()
+
+    def _edit_release(self, src, i, dragging):
+        if dragging:
+            if i is None:  # dragged off the board: remove the piece
+                self.selected = None
+                self.set_square(src, None)
+                return
+            if i != src:
+                self._edit_move(src, i)
+                return
+        self.redraw()
+
+    def _edit_move(self, a, b):
+        self.edit_board[b] = self.edit_board[a]
+        self.edit_board[a] = None
+        self.selected = None
+        self.redraw()
+        self.on_edit_change()
+
+    def set_square(self, i, p):
+        self.edit_board[i] = p
+        self.redraw()
+        self.on_edit_change()
+
+
+class Tooltip:
+    palette = None
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.tip = widget, text, None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+
+    def show(self, _e=None):
+        text = self.text() if callable(self.text) else self.text
+        if self.tip or not text:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        p = Tooltip.palette or PALETTES["dark"]
+        tk.Label(self.tip, text=text, background=p["panel"], foreground=p["fg"], relief="solid",
+                 borderwidth=1, font=(UI_FONT, 9), padx=8, pady=5, justify="left", wraplength=420).pack()
+
+    def hide(self, _e=None):
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
+# -------------------------------------------------------------------------- app
+
+def windows_prefers_dark():
+    if not IS_WIN:
+        return True
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+    except Exception:
+        return True
+
+
+def outcome_text(b):
+    """Plain-words description of a finished game, or None."""
+    if not b.is_game_over():
+        return None
+    o = b.outcome()
+    if o is None:
+        return "Game over"
+    if o.winner is None:
+        if b.is_stalemate():
+            return "Stalemate - a draw"
+        if b.is_insufficient_material():
+            return "Neither side can win - a draw"
+        return "Draw"
+    w = "White" if o.winner else "Black"
+    loser = "Black" if o.winner else "White"
+    if b.is_variant_loss() or b.is_variant_win():
+        return f"{w} wins - {loser}'s king exploded"
+    if b.is_checkmate():
+        return f"{w} wins by checkmate"
+    return f"{w} wins"
+
+
+class App:
+    def __init__(self, root):
+        global UI_FONT
+        self.root = root
+        self.runner = Runner()
+        self.aux = Runner()          # reading proofs, alongside a search
+        self.aux_out, self.aux_err = [], []
+        self.sys = SysInfo()
+        self.settings = load_json(SETTINGS_FILE, {})
+        self.history = load_json(HISTORY_FILE, [])
+        if not isinstance(self.history, list):
+            self.history = []
+        self.current_proof = None
+        self.current_run = None
+        self.run_started = 0.0
+        self.run_budget = 10.0
+        self.run_elapsed = 0.0
+        self.out_lines, self.err_lines = [], []
+        self._fen_lock = False
+        self.halfmove, self.fullmove = "0", "1"
+        self.rec = None
+        self.banner_kind = "info"
+        self.chain = None          # state of a "keep looking for shorter wins" search
+        try:  # the moves and variations from last time (deleted only by you)
+            self.game = GameModel.from_json(load_json(GAME_FILE, {})) if os.path.isfile(GAME_FILE) \
+                else GameModel(START_FEN)
+        except Exception:
+            self.game = GameModel(START_FEN)
+        self.proof_tree, self.pnode, self._proof_cache, self._proof_note = None, None, {}, ""
+        self._proof_loading = None
+        self.mode = "play"
+
+        if IS_WIN and "Segoe UI Variable Text" in tkfont.families(root):
+            UI_FONT = "Segoe UI Variable Text"
+        root.title(APP_NAME)
+        self._set_icon()
+        self.has_sv = self._load_theme()
+
+        s = self.settings
+        if s.get("layout_version", 0) < 4:  # first run of the solvedchess-style version: switch to its look
+            s.pop("board_theme", None)
+            s.pop("theme", None)
+        theme = s.get("theme") or "dark"
+        self.v_theme = tk.StringVar(value=theme)
+        bt = s.get("board_theme", "Solved")
+        self.v_board_theme = tk.StringVar(value=bt if bt in BOARD_THEMES else "Solved")
+        saved_exe = s.get("exe") or ""
+        self.v_exe = tk.StringVar(value=saved_exe if os.path.isfile(saved_exe) else find_provari())
+        self.v_seconds = tk.StringVar(value=str(s.get("seconds", 30)))
+        self.v_threads = tk.StringVar(value=str(s.get("threads", max(1, self.sys.physical - 1))))
+        self.v_memory = tk.StringVar(value=str(s.get("memory", "")))
+        self.v_auto = tk.BooleanVar(value=bool(s.get("auto", True)))
+        self.v_attacker = tk.StringVar(value=s.get("attacker", "Side to move"))
+        self.v_most = tk.StringVar(value=str(s.get("most", "")))
+        self.v_shorten = tk.BooleanVar(value=bool(s.get("shorten", False)))
+        self.v_unlimited = tk.BooleanVar(value=bool(s.get("unlimited", False)))
+        self.last_status = ""
+        self.v_use_tb = tk.BooleanVar(value=bool(s.get("use_tb", True)))
+        saved_tb = [d for d in (s.get("tb") or "").split(TB_SEP) if d]
+        # folders moved or renamed since last time: look for the tablebases again
+        self.v_tb = tk.StringVar(value=TB_SEP.join(saved_tb) if saved_tb and all(os.path.isdir(d) for d in saved_tb)
+                                 else find_tablebases())
+        self.v_side = tk.StringVar(value="w")
+        self.v_castle = {k: tk.BooleanVar(value=True) for k in "KQkq"}
+        self.v_ep = tk.StringVar(value="-")
+        self.v_fen = tk.StringVar()
+        self.v_input = tk.StringVar()
+        self.v_status = tk.StringVar(value="Ready")
+        self.v_elapsed = tk.StringVar(value="")
+        self.v_moves = tk.StringVar()
+        self.v_proof_label = tk.StringVar(value="No proof loaded yet - solve a position, or open a .pvr file.")
+        self.v_cpu_txt = tk.StringVar(value="")
+        self.v_ram_txt = tk.StringVar(value="")
+        self.v_rec_txt = tk.StringVar(value="")
+        self.v_summary = tk.StringVar(value="")
+        self.v_game_status = tk.StringVar(value="")
+        self.v_settings_open = tk.BooleanVar(value=bool(s.get("settings_open", True)))
+
+        self._build()
+        self.apply_theme()
+        self.refresh_position()
+        if s.get("proof") and os.path.isfile(s["proof"]):
+            self.set_proof(s["proof"])
+        self._apply_auto_state()
+        self._apply_unlimited_state()
+        self._toggle_settings(self.v_settings_open.get() and not self.compact)
+        for v in (self.v_seconds, self.v_threads, self.v_memory, self.v_use_tb, self.v_shorten, self.v_unlimited):
+            v.trace_add("write", lambda *a: self._update_summary())
+        self.v_seconds.trace_add("write", lambda *a: self.update_recommendation())
+        root.update_idletasks()
+        req_w, req_h = root.winfo_reqwidth(), root.winfo_reqheight()
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+[+-]-?\d+)?", s.get("geometry") or "")
+        if m:  # restore the last window, but never smaller than the layout needs
+            w, h = max(int(m.group(1)), req_w), max(int(m.group(2)), req_h)
+            root.geometry(f"{w}x{h}{m.group(3) or ''}")
+        if (req_h > root.winfo_screenheight() - 80 * self.scale or req_w > root.winfo_screenwidth()) and IS_WIN:
+            root.state("zoomed")
+        for key, fn in (("<Left>", lambda: self.nav("back")), ("<Right>", lambda: self.nav("fwd")),
+                        ("<Home>", lambda: self.nav("start")), ("<End>", lambda: self.nav("end")),
+                        ("<Up>", lambda: self.nav("up")), ("<Down>", lambda: self.nav("down")),
+                        ("f", self.flip)):
+            root.bind_all(key, lambda e, fn=fn: self._key(e, fn))
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self._poll)
+        root.after(300, self._startup_checks)
+        root.after(1000, self._sys_tick)
+
+    def _key(self, e, fn):
+        w = e.widget
+        if isinstance(w, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox, tk.Spinbox)):
+            return None
+        if isinstance(w, tk.Text) and str(w.cget("state")) == "normal":
+            return None
+        fn()
+        return "break"
+
+    # ---- look
+    def _set_icon(self):
+        ico = os.path.join(APP_DIR, "provari.ico")
+        png = os.path.join(APP_DIR, "provari.png")
+        try:
+            self._icon_img = tk.PhotoImage(file=png)
+            if IS_WIN and os.path.exists(ico):
+                self.root.iconbitmap(default=ico)
+            else:
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            self._icon_img = None
+
+    def _load_theme(self):
+        try:
+            self.root.tk.call("source", THEME_FILE)
+            return True
+        except Exception:
+            return False
+
+    def apply_theme(self):
+        mode = self.v_theme.get() if self.v_theme.get() in PALETTES else "dark"
+        st = ttk.Style()
+        if self.has_sv:
+            st.theme_use(f"sun-valley-{mode}")
+        elif "vista" in st.theme_names():
+            st.theme_use("vista")
+        p = self.pal = PALETTES[mode]
+        Tooltip.palette = p
+        st.configure(".", background=p["bg"]) if self.has_sv else None
+        st.configure("Brand.TLabel", font=(UI_FONT, 15, "bold"), foreground=p["fg"])
+        st.configure("BrandAccent.TLabel", font=(UI_FONT, 15, "bold"), foreground=p["accent"])
+        st.configure("Sub.TLabel", foreground=p["muted"], font=(UI_FONT, 10))
+        st.configure("Hint.TLabel", foreground=p["muted"], font=(UI_FONT, 9))
+        st.configure("Section.TLabel", font=(UI_FONT, 11, "bold"))
+        st.configure("Stat.TLabel", foreground=p["muted"], font=(UI_FONT, 9))
+        st.configure("Summary.TLabel", foreground=p["muted"], font=(UI_FONT, 10))
+        st.configure("Rec.TLabel", font=(UI_FONT, 10, "bold"))
+        st.configure("Pill.TLabel", background=p["soft_bg"], foreground=p["soft_fg"],
+                     font=(UI_FONT, 10, "bold"), padding=(10, 4))
+        st.configure("Big.Accent.TButton", font=(UI_FONT, 11, "bold"), padding=(18, 6))
+        st.configure("Big.TButton", font=(UI_FONT, 11), padding=(12, 6))
+        st.configure("Nav.TButton", font=(PIECE_FONT, 13), padding=(6, 3))
+        st.configure("Icon.TButton", font=(PIECE_FONT, 13), padding=(8, 4))
+        st.configure("Icon.Toggle.TButton", font=(UI_FONT, 10), padding=(10, 5))
+        st.configure("Gear.Toggle.TButton", font=(PIECE_FONT, 14), padding=(8, 2))
+        st.configure("Tool.Toggle.TButton", font=(PIECE_FONT, 16), padding=(6, 2))
+        st.configure("Piece.Toggle.TButton", padding=(3, 3))
+        st.configure("Treeview", rowheight=int(26 * self.root.winfo_fpixels("1i") / 96))
+        bg = st.lookup(".", "background") or p["bg"]
+        self.root.configure(bg=bg)
+        for t in (self.log, self.explore_txt):
+            t.configure(bg=p["text_bg"], fg=p["text_fg"], insertbackground=p["text_fg"],
+                        selectbackground=p["sel"], selectforeground=p["text_fg"] if mode == "light" else "#fff")
+            t.tag_configure("cmd", foreground=p["cmd"])
+            t.tag_configure("err", foreground=p["err"])
+            t.tag_configure("good", foreground=p["good"], font=(MONO_FONT, 10, "bold"))
+            t.tag_configure("head", foreground=p["head"], font=(MONO_FONT, 10, "bold"))
+        self.pill.configure(bg=p["soft_bg"], fg=p["soft_fg"])
+        self.proof_pill.configure(bg=p["soft_bg"], fg=p["soft_fg"])
+        for tx in (self.proof_path_txt, self.proof_opts_txt):
+            tx.configure(bg=p["text_bg"], fg=p["fg"], selectbackground=p["sel"])
+            tx.tag_configure("num", foreground=p["muted"])
+            tx.tag_configure("cur", background=p["soft_bg"], foreground=p["soft_fg"])
+            tx.tag_configure("hint", foreground=p["muted"], font=(UI_FONT, 10))
+            tx.tag_configure("val", foreground=p["muted"], font=(UI_FONT, 10))
+            tx.tag_configure("head", foreground=p["muted"], font=(UI_FONT, 10, "bold"))
+            tx.tag_configure("best", foreground=p["good"], font=(UI_FONT, 11, "bold"))
+            tx.tag_configure("good", foreground=p["good"], font=(UI_FONT, 11, "bold"))
+            tx.tag_configure("warn", foreground=p["head"], font=(UI_FONT, 10))
+            tx.tag_configure("opt", font=(UI_FONT, 11, "bold"))
+        mt = self.moves_txt
+        mt.configure(bg=p["text_bg"], fg=p["fg"], selectbackground=p["sel"])
+        mt.tag_configure("num", foreground=p["muted"])
+        mt.tag_configure("mv", foreground=p["fg"])
+        mt.tag_configure("cur", background=p["soft_bg"], foreground=p["soft_fg"])
+        mt.tag_configure("hint", foreground=p["muted"], font=(UI_FONT, 10))
+        mt.tag_configure("var", foreground=p["muted"], font=(UI_FONT, 10))
+        mt.tag_raise("cur")
+        self.board.set_colors(self.v_board_theme.get(), bg)
+        self._palette_images(mode)
+        self.theme_btn.configure(text="☀  Light" if mode == "dark" else "☾  Dark")
+        self.set_banner(self.banner.cget("text"), self.banner_kind, self.banner_detail.cget("text"))
+        self._render_moves()
+        self._title_bar(mode == "dark")
+
+    def _title_bar(self, dark):
+        if not IS_WIN:
+            return
+        try:
+            import ctypes
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            val = ctypes.c_int(1 if dark else 0)
+            for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / older Win10)
+                if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                    break
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w > 1 and self.root.state() == "normal":  # nudge Windows to repaint the title bar
+                self.root.geometry(f"{w + 1}x{h}")
+                self.root.geometry(f"{w}x{h}")
+        except Exception:
+            pass
+
+    def _palette_images(self, mode):
+        """In dark mode, show palette pieces on light tiles so the black ones stay visible."""
+        imgs = getattr(self, "pal_imgs", None)
+        if not imgs:
+            return
+        if mode == "dark" and self.pal_tiles is None:
+            self.pal_tiles = {}
+            for p, img in imgs.items():
+                w, h = img.width(), img.height()
+                tile = tk.PhotoImage(width=w, height=h)
+                tile.put("#e9d3c1", to=(0, 0, w, h))
+                tile.tk.call(tile, "copy", img)  # alpha-blends the piece over the tile
+                self.pal_tiles[p] = tile
+        use = self.pal_tiles if mode == "dark" else imgs
+        for p, b in self.pal_buttons.items():
+            b.configure(image=use[p])
+
+    def toggle_theme(self):
+        self.v_theme.set("light" if self.v_theme.get() == "dark" else "dark")
+        self.apply_theme()
+        self.save_settings()
+
+    # ---- layout
+    def _text_box(self, parent, height, font=None):
+        frame = ttk.Frame(parent)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        txt = tk.Text(frame, height=height, wrap="word", font=font or (MONO_FONT, 10), relief="flat",
+                      borderwidth=0, padx=10, pady=8, highlightthickness=0)
+        txt.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        txt.configure(yscrollcommand=sb.set, state="disabled")
+        return frame, txt
+
+    def _build(self):
+        root = self.root
+        dpi = root.winfo_fpixels("1i")
+        scale = self.scale = dpi / 96
+        # Fit the window on the screen, including laptops with 125-150 % display scaling.
+        avail = root.winfo_screenheight() / scale - 85          # minus taskbar and title bar
+        self.compact = compact = avail < 820
+        header_h = 40 if compact else 52
+        sq_logical = max(40, min(76, (avail - header_h - 30 - 75) / 8))
+        sq = int(sq_logical * scale)
+        gap = 8 if compact else 12
+        text_lines = 3 if compact else 5
+        self.pieces = PieceImages()
+        pal_imgs = self.pieces.get(int(min(30, max(22, sq_logical * 0.5)) * scale))
+
+        outer = ttk.Frame(root, padding=(12, 8, 12, 10) if compact else (20, 12, 20, 16))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(1, weight=1)
+        outer.rowconfigure(1, weight=1)
+
+        # ---------------- header: brand + theme switch
+        head = ttk.Frame(outer)
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, gap))
+        head.columnconfigure(3, weight=1)
+        ttk.Label(head, text="provari", style="Brand.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(head, text="solver", style="BrandAccent.TLabel").grid(row=0, column=1, sticky="w")
+        if not compact:
+            ttk.Label(head, text="   Atomic chess  ·  forced wins, found and proven",
+                      style="Sub.TLabel").grid(row=0, column=2, sticky="w", pady=(4, 0))
+        self.theme_btn = ttk.Button(head, text="", command=self.toggle_theme, width=9)
+        self.theme_btn.grid(row=0, column=4, sticky="e")
+
+        # ---------------- left: board, navigation, editor tools
+        left = ttk.Frame(outer)
+        left.grid(row=1, column=0, sticky="n", padx=(0, gap + 6))
+        self.board = BoardView(left, sq, self.pieces, self.user_move, self.board_changed)
+        self.board.grid(row=0, column=0, sticky="w")
+
+        nav = ttk.Frame(left)
+        nav.grid(row=1, column=0, sticky="ew", pady=(gap, 0))
+        self.nav_buttons = []
+        for k, (glyph, fn, tip) in enumerate((("⏮", lambda: self.nav("start"), "Start (Home)"),
+                                              ("◀", lambda: self.nav("back"), "Back one move (←)"),
+                                              ("▶", lambda: self.nav("fwd"), "Forward one move (→)"),
+                                              ("⏭", lambda: self.nav("end"), "End of this line (End)\n"
+                                               "↑ ↓ switch between variations"))):
+            nav.columnconfigure(k, weight=1, uniform="nav")
+            b = ttk.Button(nav, text=glyph, style="Nav.TButton", command=fn)
+            b.grid(row=0, column=k, sticky="ew", padx=(0, 4))
+            Tooltip(b, tip)
+            self.nav_buttons.append(b)
+        tools = ttk.Frame(nav)
+        tools.grid(row=0, column=4, sticky="e", padx=(8, 0))
+        for glyph, fn, tip in (("⇅", self.flip, "Flip the board (F)"),
+                               ("⎘", self.copy_fen, "Copy this position's FEN"),
+                               ("⎗", self.paste_input, "Paste a FEN or moves from the clipboard")):
+            b = ttk.Button(tools, text=glyph, style="Icon.TButton", command=fn, width=2)
+            b.pack(side="left", padx=(0, 4))
+            Tooltip(b, tip)
+        self.v_edit = tk.BooleanVar(value=False)
+        self.edit_btn = ttk.Checkbutton(tools, text="✎  Edit board", variable=self.v_edit,
+                                        style="Icon.Toggle.TButton", command=self._edit_toggled)
+        self.edit_btn.pack(side="left")
+        Tooltip(self.edit_btn, "Board editor: put any piece on any square, ignoring the rules.\n"
+                               "Press Done to play on from the position you set up.")
+
+        # ---------------- right column
+        right = ttk.Frame(outer)
+        right.grid(row=1, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(5, weight=1)
+
+        # editor panel (only in edit mode; it takes the move list's place)
+        ed = self.edit_panel = ttk.Frame(right, style="Card.TFrame", padding=10 if compact else 12)
+        pal = ttk.Frame(ed)
+        pal.grid(row=0, column=0, sticky="w")
+        tool_specs = [("move", "✥", "Move pieces: drag them, or click a piece then a square"),
+                      ("erase", "✖", "Erase: click squares to clear them (right-click works too)")]
+        for col, (value, glyph, tip) in enumerate(tool_specs):
+            b = ttk.Radiobutton(pal, text=glyph, value=value, variable=self.board.tool, style="Tool.Toggle.TButton",
+                                command=self._tool_changed, width=2)
+            b.grid(row=0, column=col, rowspan=2, sticky="ns", padx=(0, 4))
+            Tooltip(b, tip)
+        ttk.Separator(pal, orient="vertical").grid(row=0, column=2, rowspan=2, sticky="ns", padx=8)
+        self.pal_buttons, self.pal_tiles = {}, None
+        self.pal_imgs = pal_imgs
+        for row, color in enumerate(("w", "b")):
+            for k, letter in enumerate("kqrbnp"):
+                piece = letter.upper() if color == "w" else letter
+                kw = {"image": pal_imgs[piece]} if pal_imgs else {"text": FILLED[letter], "width": 2}
+                b = ttk.Radiobutton(pal, value=piece, variable=self.board.tool, style="Piece.Toggle.TButton",
+                                    command=self._tool_changed, **kw)
+                b.grid(row=row, column=3 + k, padx=1, pady=1)
+                if pal_imgs:
+                    self.pal_buttons[piece] = b
+                Tooltip(b, f"Place a {'White' if color == 'w' else 'Black'} {PIECE_NAMES[letter].lower()} "
+                           "(click a square; click again to remove)")
+
+        pos = ttk.Frame(ed)
+        pos.grid(row=0, column=1, sticky="nw", padx=(18, 0))
+        ttk.Label(pos, text="To move", style="Stat.TLabel").grid(row=0, column=0, sticky="w")
+        seg = ttk.Frame(pos)
+        seg.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        for value, label in (("w", "White"), ("b", "Black")):
+            ttk.Radiobutton(seg, text=label, value=value, variable=self.v_side, style="Toggle.TButton",
+                            command=self.board_changed, width=6).pack(side="left", padx=(0, 2))
+        cf = ttk.Frame(pos)
+        for k, label, tip in (("K", "W O-O", "White may castle kingside"), ("Q", "W O-O-O", "White may castle queenside"),
+                              ("k", "B O-O", "Black may castle kingside"), ("q", "B O-O-O", "Black may castle queenside")):
+            b = ttk.Checkbutton(cf, text=label, variable=self.v_castle[k], style="Toggle.TButton",
+                                command=self.board_changed)
+            b.pack(side="left", padx=(0, 2))
+            Tooltip(b, tip)
+        ttk.Label(pos, text="Castling rights", style="Stat.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        cf.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Label(pos, text="En passant", style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=(14, 0))
+        ep = ttk.Entry(pos, textvariable=self.v_ep, width=4)
+        ep.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(2, 0))
+        ep.bind("<KeyRelease>", lambda e: self.board_changed())
+        Tooltip(ep, "The square a pawn can capture en passant on (like e3), or - for none.")
+        ed.columnconfigure(1, weight=1)
+        bf = ttk.Frame(ed)
+        bf.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(gap, 0))
+        for i, (label, cmd, style) in enumerate((("Start position", lambda: self._edit_load(START_FEN), "TButton"),
+                                                 ("Clear board", self.clear_board, "TButton"),
+                                                 ("Cancel", self.cancel_edit, "TButton"),
+                                                 ("✔  Done", self.done_edit, "Accent.TButton"))):
+            bf.columnconfigure(i, weight=1, uniform="b")
+            ttk.Button(bf, text=label, command=cmd, style=style).grid(row=0, column=i, sticky="ew",
+                                                                       padx=(0 if i == 0 else 4, 0))
+
+        # input bar: FEN or moves
+        bar = ttk.Frame(right)
+        bar.grid(row=0, column=0, sticky="ew")
+        bar.columnconfigure(0, weight=1)
+        self.input_entry = ttk.Entry(bar, textvariable=self.v_input, font=(MONO_FONT, 10))
+        self.input_entry.grid(row=0, column=0, sticky="ew")
+        self.input_entry.bind("<Return>", lambda e: self.load_input())
+        Tooltip(self.input_entry, "Paste a FEN, or a list of moves (like 1. Nf3 f6 2. Ng5), then press Enter.\n"
+                                  "The box shows the FEN of the position on the board.")
+        ttk.Button(bar, text="Go", command=self.load_input).grid(row=0, column=1, padx=(6, 0))
+        ttk.Button(bar, text="Copy", command=self.copy_fen).grid(row=0, column=2, padx=(4, 0))
+
+        # tool card: prove + settings
+        card = ttk.Frame(right, style="Card.TFrame", padding=10 if compact else 12)
+        card.grid(row=1, column=0, sticky="ew", pady=(gap, 0))
+        card.columnconfigure(0, weight=1)
+        tb = ttk.Frame(card)
+        tb.grid(row=0, column=0, sticky="ew")
+        tb.columnconfigure(1, weight=1)
+        self.pill = tk.Label(tb, text="Prove", font=(UI_FONT, 10, "bold"), padx=12, pady=4)
+        self.pill.grid(row=0, column=0, sticky="w")
+        ttk.Label(tb, textvariable=self.v_summary, style="Summary.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        self.btn_solve = ttk.Button(tb, text="▶  Prove", style="Big.Accent.TButton", command=self.solve)
+        self.btn_solve.grid(row=0, column=2, sticky="e")
+        Tooltip(self.btn_solve, "Search the position on the board for a forced win, and prove it.")
+        self.btn_stop = ttk.Button(tb, text="■", style="Big.TButton", command=self.stop, state="disabled", width=3)
+        self.btn_stop.grid(row=0, column=3, sticky="e", padx=(6, 0))
+        Tooltip(self.btn_stop, "Stop the search")
+        self.gear = ttk.Checkbutton(tb, text="⚙", style="Gear.Toggle.TButton", variable=self.v_settings_open,
+                                    command=lambda: self._toggle_settings(self.v_settings_open.get()))
+        self.gear.grid(row=0, column=4, sticky="e", padx=(6, 0))
+        Tooltip(self.gear, "Show or hide the search settings")
+
+        sp = self.settings_panel = ttk.Frame(card)
+        sp.columnconfigure(5, weight=1)
+        ttk.Separator(sp).grid(row=0, column=0, columnspan=6, sticky="ew", pady=(10, 4))
+        self.sp_time = self._field(sp, 1, 0, "Time (s)", self.v_seconds, 6, 10,
+                                   "How long to search. Hard positions can need minutes.")
+        ttk.Label(sp, text="Win for").grid(row=1, column=2, sticky="w", pady=(8, 0))
+        att = ttk.Combobox(sp, textvariable=self.v_attacker, values=["Side to move", "White", "Black"],
+                           state="readonly", width=12)
+        att.grid(row=1, column=3, sticky="w", padx=(6, 18), pady=(8, 0))
+        self._field(sp, 1, 4, "Max moves", self.v_most, 5, 1,
+                    "Only accept wins in at most this many moves. Leave blank for any length.", last=True)
+        self.sp_threads = self._field(sp, 2, 0, "Threads", self.v_threads, 6, 1, "CPU threads to search with.")
+        self.sp_memory = self._field(sp, 2, 2, "Memory (MB)", self.v_memory, 8, 256,
+                                     "Memory for the search. If it fills up, the search stops.")
+        auto = ttk.Checkbutton(sp, text="Use recommended", variable=self.v_auto, style="Switch.TCheckbutton",
+                               command=self._apply_auto_state)
+        auto.grid(row=2, column=4, columnspan=2, sticky="w", pady=(8, 0))
+        Tooltip(auto, "Keep Threads and Memory at the values recommended for this PC (below).\n"
+                      "Turn off to type your own.")
+        opts = ttk.Frame(sp)
+        opts.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        opts.columnconfigure(3, weight=1)
+        nl = ttk.Checkbutton(opts, text="No time limit", variable=self.v_unlimited, style="Switch.TCheckbutton",
+                             command=self._apply_unlimited_state)
+        nl.grid(row=0, column=0, sticky="w", padx=(0, 16))
+        Tooltip(nl, "Keep searching until provari finds a win, proves there is none, or fills its memory - "
+                    "or until you press Stop.\nThe PC is kept awake while it runs.\n\nStopping by hand ends the "
+                    "search without a proof, except for wins already found.")
+        sh = ttk.Checkbutton(opts, text="Keep looking for shorter wins", variable=self.v_shorten,
+                             style="Switch.TCheckbutton")
+        sh.grid(row=0, column=1, sticky="w", padx=(0, 16))
+        self.sw_shorten = sh
+        Tooltip(sh, "After finding a win, keep searching for a shorter one.\n\n"
+                    "With a time limit, provari does this within the time and saves the shortest win at the end.\n"
+                    "With no time limit, every shorter win is saved as soon as it is found, and the search goes on "
+                    "until no shorter win exists (proven) or you press Stop.")
+        tbs = ttk.Checkbutton(opts, text="Tablebases", variable=self.v_use_tb, style="Switch.TCheckbutton")
+        tbs.grid(row=0, column=2, sticky="w")
+        Tooltip(tbs, lambda: "Endgame tables (.atbw files) - they make endings much faster.\n" + (self.v_tb.get() or ""))
+
+        ttk.Separator(sp).grid(row=4, column=0, columnspan=6, sticky="ew", pady=(10, 8))
+        pc = ttk.Frame(sp)
+        pc.grid(row=5, column=0, columnspan=6, sticky="ew")
+        pc.columnconfigure(1, weight=1)
+        pc.columnconfigure(4, weight=1)
+        ttk.Label(pc, text="This PC", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        cores_txt = f"{self.sys.cpu_name}  ·  {self.sys.physical} cores / {self.sys.logical} threads"
+        total, _ = self.sys.memory()
+        if total:
+            cores_txt += f"  ·  {total / 1024:.0f} GB RAM"
+        ttk.Label(pc, text=cores_txt, style="Stat.TLabel").grid(row=0, column=1, columnspan=5, sticky="w", padx=(10, 0))
+        ttk.Label(pc, text="CPU", style="Stat.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.cpu_bar = ttk.Progressbar(pc, maximum=100)
+        self.cpu_bar.grid(row=1, column=1, sticky="ew", padx=(10, 8), pady=(6, 0))
+        ttk.Label(pc, textvariable=self.v_cpu_txt, style="Stat.TLabel", width=10).grid(row=1, column=2, sticky="w", pady=(6, 0))
+        ttk.Label(pc, text="RAM", style="Stat.TLabel").grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(6, 0))
+        self.ram_bar = ttk.Progressbar(pc, maximum=100)
+        self.ram_bar.grid(row=1, column=4, sticky="ew", padx=(10, 8), pady=(6, 0))
+        ttk.Label(pc, textvariable=self.v_ram_txt, style="Stat.TLabel", width=14).grid(row=1, column=5, sticky="w", pady=(6, 0))
+        recf = ttk.Frame(pc)
+        recf.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+        recf.columnconfigure(1, weight=1)
+        ttk.Label(recf, text="Recommended", style="Stat.TLabel").grid(row=0, column=0, sticky="w")
+        rec_lbl = ttk.Label(recf, textvariable=self.v_rec_txt, style="Rec.TLabel")
+        rec_lbl.grid(row=0, column=1, sticky="w", padx=(10, 0))
+        why = ttk.Label(recf, text="ⓘ Why?", style="Stat.TLabel", cursor="question_arrow")
+        why.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        Tooltip(why, lambda: self.rec[2] if self.rec else "")
+        Tooltip(rec_lbl, lambda: self.rec[2] if self.rec else "")
+        self.btn_apply = ttk.Button(recf, text="Apply", command=self.apply_recommendation)
+        self.btn_apply.grid(row=0, column=3, sticky="e")
+
+        # progress + result banner
+        act = ttk.Frame(right)
+        act.grid(row=2, column=0, sticky="ew", pady=(gap, 0))
+        act.columnconfigure(1, weight=1)
+        ttk.Label(act, textvariable=self.v_elapsed, style="Stat.TLabel", width=12).grid(row=0, column=0, sticky="w")
+        self.progress = ttk.Progressbar(act, mode="determinate", maximum=1000)
+        self.progress.grid(row=0, column=1, sticky="ew")
+        self.status_lbl = ttk.Label(act, textvariable=self.v_status, style="Stat.TLabel", font=(MONO_FONT, 9))
+        self.status_lbl.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
+        self.banner_box = tk.Frame(right, highlightthickness=0, bd=0)
+        self.banner_box.grid(row=3, column=0, sticky="ew", pady=(gap - 4, 0))
+        self.banner_box.columnconfigure(1, weight=1)
+        self.banner_stripe = tk.Frame(self.banner_box, width=4)
+        self.banner_stripe.grid(row=0, column=0, rowspan=2, sticky="ns")
+        self.banner = tk.Label(self.banner_box, text="Play moves on the board, then press Prove.",
+                               font=(UI_FONT, 12, "bold"), anchor="w", padx=14, pady=8, justify="left")
+        self.banner.grid(row=0, column=1, sticky="ew")
+        self.banner_detail = tk.Label(self.banner_box, text="", font=(MONO_FONT, 10), anchor="w", padx=14,
+                                      justify="left")
+        self.banner_explore = ttk.Button(self.banner_box, text="♞  Explore on board", style="Accent.TButton",
+                                         command=self.explore_on_board)
+        Tooltip(self.banner_explore, "Step through the proof on the board: every defence and the winning reply.")
+        self.banner_box.bind("<Configure>", lambda e: (self.banner.configure(wraplength=max(200, e.width - 40)),
+                                                       self.banner_detail.configure(wraplength=max(200, e.width - 40))))
+
+        # move history
+        mv = self.moves_panel = ttk.Frame(right, style="Card.TFrame", padding=(10, 8))
+        mv.grid(row=4, column=0, sticky="ew", pady=(gap, 0))
+        mv.columnconfigure(1, weight=1)
+        ttk.Label(mv, text="Moves     ", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(mv, textvariable=self.v_game_status, style="Stat.TLabel").grid(row=0, column=1, sticky="e", padx=8)
+        ng = ttk.Button(mv, text="⟲  New game", command=self.new_game_clicked)
+        ng.grid(row=0, column=2, sticky="e")
+        Tooltip(ng, "Start over from the starting position (deletes all moves and variations).")
+        box, self.moves_txt = self._text_box(mv, 2 if compact else 3, font=(UI_FONT, 11))
+        box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.moves_txt.configure(cursor="arrow", padx=4, pady=4, spacing1=2, spacing3=2)
+        self.moves_txt.tag_bind("mv", "<Button-1>", self._moves_click)
+        self.moves_txt.tag_bind("mv", "<Button-3>", self._moves_menu)
+        self.moves_txt.tag_bind("mv", "<Enter>", lambda e: self.moves_txt.configure(cursor="hand2"))
+        self.moves_txt.tag_bind("mv", "<Leave>", lambda e: self.moves_txt.configure(cursor="arrow"))
+        info = ttk.Label(mv, text="  \u24D8", style="Stat.TLabel", cursor="question_arrow")
+        info.grid(row=0, column=0, sticky="e")
+        Tooltip(info, "Click a move to go there. Right-click a move to delete it or make it the main line.\n"
+                    "Playing a different move from an earlier position adds a variation (in brackets).")
+
+        # proof explorer (replaces the move list while exploring a proof)
+        self.v_proof_title = tk.StringVar()
+        pp = self.proof_panel = ttk.Frame(right, style="Card.TFrame", padding=(10, 8))
+        pp.columnconfigure(1, weight=1)
+        self.proof_pill = tk.Label(pp, text="Proof explorer", font=(UI_FONT, 10, "bold"), padx=10, pady=2)
+        self.proof_pill.grid(row=0, column=0, sticky="w")
+        ttk.Label(pp, textvariable=self.v_proof_title, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=8)
+        addb = ttk.Button(pp, text="+ Add line to my moves", command=self.proof_to_game)
+        addb.grid(row=0, column=2, sticky="e")
+        Tooltip(addb, "Copy the moves from the start of the proof to here into your move list.")
+        ttk.Button(pp, text="✕  Close", command=self.close_proof).grid(row=0, column=3, sticky="e", padx=(6, 0))
+        box, self.proof_path_txt = self._text_box(pp, 2, font=(UI_FONT, 11))
+        box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.proof_path_txt.configure(cursor="arrow", padx=4, pady=2, spacing1=2, spacing3=2)
+        self.proof_path_txt.tag_bind("mv", "<Button-1>",
+                                     lambda e: self._proof_click(e, self.proof_path_txt, "_ptag_nodes"))
+        box, self.proof_opts_txt = self._text_box(pp, 4 if compact else 6, font=(UI_FONT, 11))
+        box.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.proof_opts_txt.configure(cursor="arrow", padx=4, pady=2, spacing1=3, spacing3=3)
+        for tg in ("opt", "val"):
+            self.proof_opts_txt.tag_bind(tg, "<Button-1>",
+                                         lambda e: self._proof_click(e, self.proof_opts_txt, "_otag_nodes"))
+            self.proof_opts_txt.tag_bind(tg, "<Enter>", lambda e: self.proof_opts_txt.configure(cursor="hand2"))
+            self.proof_opts_txt.tag_bind(tg, "<Leave>", lambda e: self.proof_opts_txt.configure(cursor="arrow"))
+
+        nb = ttk.Notebook(right)
+        nb.grid(row=5, column=0, sticky="nsew", pady=(gap, 0))
+        self.nb = nb
+
+        # Output tab
+        tab_out = ttk.Frame(nb, padding=8)
+        nb.add(tab_out, text="  Output  ")
+        tab_out.rowconfigure(0, weight=1)
+        tab_out.columnconfigure(0, weight=1)
+        box, self.log = self._text_box(tab_out, text_lines)
+        box.grid(row=0, column=0, sticky="nsew")
+        lb = ttk.Frame(tab_out)
+        lb.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(lb, text="Clear", command=self.clear_log).pack(side="left")
+        ttk.Button(lb, text="Copy all", command=self.copy_log).pack(side="left", padx=4)
+        ttk.Button(lb, text="Open Proofs folder", command=self.open_proofs).pack(side="right")
+
+        # Proof tab
+        tab_pf = ttk.Frame(nb, padding=8)
+        nb.add(tab_pf, text="  Proof  ")
+        tab_pf.columnconfigure(0, weight=1)
+        tab_pf.rowconfigure(3, weight=1)
+        if not compact:
+            ttk.Label(tab_pf, textvariable=self.v_proof_label, style="Hint.TLabel").grid(row=0, column=0, sticky="w")
+        pb = ttk.Frame(tab_pf)
+        pb.grid(row=1, column=0, sticky="ew", pady=(0 if compact else 8, 0))
+        ttk.Button(pb, text="Open proof file...", command=self.open_proof).pack(side="left")
+        self.btn_check = ttk.Button(pb, text="✔  Verify proof", command=self.check_proof)
+        self.btn_check.pack(side="left", padx=6)
+        Tooltip(self.btn_check, "Runs provari's independent checker on the proof.")
+        self.btn_board = ttk.Button(pb, text="♞  Explore on board", style="Accent.TButton",
+                                    command=self.explore_on_board)
+        self.btn_board.pack(side="left", padx=(0, 6))
+        self.btn_pgn = ttk.Button(pb, text="Export PGN...", command=self.export_pgn)
+        self.btn_pgn.pack(side="left")
+        mvf = ttk.Frame(tab_pf)
+        mvf.grid(row=2, column=0, sticky="ew", pady=(gap - 4, gap - 6))
+        mvf.columnconfigure(1, weight=1)
+        ttk.Label(mvf, text="After moves").grid(row=0, column=0, sticky="w")
+        me = ttk.Entry(mvf, textvariable=self.v_moves, font=(MONO_FONT, 10))
+        me.grid(row=0, column=1, sticky="ew", padx=6)
+        me.bind("<Return>", lambda e: self.explore())
+        ttk.Button(mvf, text="Show", command=self.explore).grid(row=0, column=2)
+        ttk.Button(mvf, text="← Back", command=self.explore_back).grid(row=0, column=3, padx=4)
+        ttk.Button(mvf, text="Root", command=self.explore_root).grid(row=0, column=4)
+        box, self.explore_txt = self._text_box(tab_pf, 3)
+        box.grid(row=3, column=0, sticky="nsew")
+        self.explore_txt.configure(cursor="hand2")
+        self.explore_txt.bind("<Double-Button-1>", self._explore_dclick)
+        if compact:
+            Tooltip(pb, lambda: self.v_proof_label.get())
+            Tooltip(self.explore_txt, "Double-click any move to follow it.")
+        else:
+            ttk.Label(tab_pf, text="Tip: double-click any move in the text to follow it.", style="Hint.TLabel").grid(
+                row=4, column=0, sticky="w", pady=(6, 0))
+
+        # Runs tab (history of searches)
+        tab_h = ttk.Frame(nb, padding=8)
+        nb.add(tab_h, text="  Runs  ")
+        tab_h.rowconfigure(0, weight=1)
+        tab_h.columnconfigure(0, weight=1)
+        self.hist = ttk.Treeview(tab_h, columns=("when", "result", "fen"), show="headings", height=3 if compact else 4)
+        for col, w, label in (("when", 140, "When"), ("result", 260, "Result"), ("fen", 360, "Position")):
+            self.hist.heading(col, text=label, anchor="w")
+            self.hist.column(col, width=w, stretch=(col == "fen"))
+        self.hist.grid(row=0, column=0, sticky="nsew")
+        hs = ttk.Scrollbar(tab_h, orient="vertical", command=self.hist.yview)
+        hs.grid(row=0, column=1, sticky="ns")
+        self.hist.configure(yscrollcommand=hs.set)
+        self.hist.bind("<Double-1>", self._hist_open)
+        hb = ttk.Frame(tab_h)
+        hb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(hb, text="Double-click a row to load its position (and proof).", style="Hint.TLabel").pack(side="left")
+        ttk.Button(hb, text="Clear list", command=self.clear_history).pack(side="right")
+        self._refresh_history()
+
+        # Settings tab
+        tab_s = ttk.Frame(nb, padding=10)
+        nb.add(tab_s, text="  Settings  ")
+        tab_s.columnconfigure(0, weight=1)
+        exe_row = ttk.Frame(tab_s)
+        exe_row.grid(row=0, column=0, sticky="ew")
+        ttk.Label(exe_row, text="provari program").pack(side="left")
+        ttk.Button(exe_row, text="Auto-detect", command=self.autodetect).pack(side="right", padx=(4, 0))
+        ttk.Button(exe_row, text="Browse...", command=self.browse_exe).pack(side="right")
+        ttk.Entry(exe_row, textvariable=self.v_exe).pack(side="left", fill="x", expand=True, padx=8)
+        tb_row = ttk.Frame(tab_s)
+        tb_row.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(tb_row, text="Tablebases").pack(side="left")
+        ttk.Button(tb_row, text="Browse...", command=self.browse_tb).pack(side="right")
+        ttk.Entry(tb_row, textvariable=self.v_tb).pack(side="left", fill="x", expand=True, padx=8)
+        look = ttk.Frame(tab_s)
+        look.grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(look, text="Board colours").pack(side="left")
+        bt = ttk.Combobox(look, textvariable=self.v_board_theme, values=list(BOARD_THEMES), state="readonly", width=9)
+        bt.pack(side="left", padx=8)
+        bt.bind("<<ComboboxSelected>>", lambda e: (self.apply_theme(), self.save_settings()))
+        ttk.Button(look, text="Show provari version", command=self.show_version).pack(side="left", padx=(16, 0))
+        ttk.Label(tab_s, text=f"Proofs are saved in {PROOFS_DIR}", style="Hint.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(10, 0))
+        help_txt = (
+            "Play moves on the board (only legal Atomic moves), step through them with ← →,\n"
+            "or switch on Edit board to set up any position. Press Prove to search the position on the board.\n"
+            "Wins are saved automatically; the Proof tab verifies them, walks every defence and exports PGN.\n"
+            "'No win found' means time ran out; 'has no win' means provari proved there is no forced win.\n"
+            "Keys: ← → moves, Home / End first and last, F flips the board.")
+        help_lbl = ttk.Label(tab_s, text="ⓘ  How to use", style="Hint.TLabel", cursor="question_arrow")
+        help_lbl.grid(row=4, column=0, sticky="w", pady=(8, 0))
+        Tooltip(help_lbl, help_txt)
+
+    def _field(self, parent, row, col, label, var, width, step, tip, last=False):
+        pady = (8, 0)
+        lab = ttk.Label(parent, text=label)
+        lab.grid(row=row, column=col, sticky="w", pady=pady)
+        ent = ttk.Spinbox(parent, textvariable=var, width=width, from_=0, to=1000000, increment=step)
+        ent.grid(row=row, column=col + 1, sticky="w", padx=(6, 0 if last else 18), pady=pady)
+        Tooltip(lab, tip)
+        Tooltip(ent, tip)
+        return ent
+
+    def _toggle_settings(self, show):
+        self.v_settings_open.set(bool(show))
+        if show:
+            self.settings_panel.grid(row=1, column=0, sticky="ew")
+        else:
+            self.settings_panel.grid_forget()
+        self._update_summary()
+
+    def _update_summary(self):
+        t = "no time limit" if self.v_unlimited.get() else f"{self.v_seconds.get()} s"
+        th = self.v_threads.get()
+        parts = [t, f"{th} thread{'' if th == '1' else 's'}"]
+        try:
+            parts.append(_gb(float(self.v_memory.get())))
+        except ValueError:
+            pass
+        if self.v_shorten.get():
+            parts.append("shortest win")
+        if self.v_use_tb.get() and self.v_tb.get():
+            parts.append("tablebases")
+        self.v_summary.set("  ·  ".join(parts))
+
+    def _tool_changed(self):
+        self.board.selected = None
+        self.board.redraw()
+
+    # ---- the game on the board
+    def refresh_position(self):
+        """Show the game's current position on the board, in the FEN box and in the move list."""
+        if self.mode == "proof":
+            return self._proof_refresh()
+        node = self.game.current
+        b = self.game.board()
+        self.board.allowed = None
+        self.board.show_position(b, node.move)
+        if self.mode == "play":
+            self.v_input.set(b.fen())
+            self.v_fen.set(b.fen())
+        over = outcome_text(b)
+        if over:
+            self.v_game_status.set(over)
+        else:
+            self.v_game_status.set(("White" if b.turn else "Black") + " to move"
+                                   + ("  ·  check" if b.is_check() else ""))
+        for k, btn in enumerate(self.nav_buttons):
+            ok = (node.parent is not None) if k < 2 else bool(node.children)
+            btn.state(["!disabled"] if ok and self.mode == "play" else ["disabled"])
+        self._render_moves()
+        self._save_game_soon()
+
+    # move list, with variations in brackets
+    def _render_moves(self):
+        t = getattr(self, "moves_txt", None)
+        if t is None:
+            return
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self._tag_nodes = {}
+        if self.game.empty:
+            t.insert("end", "Play a move on the board - or paste moves or a FEN above.", ("hint",))
+        else:
+            self._emit_line(t, self.game.root, 0, True)
+            try:
+                t.see("cur.first")
+            except tk.TclError:
+                pass
+        t.configure(state="disabled")
+
+    def _emit_line(self, t, node, depth, need_number):
+        while node.children:
+            main = node.children[0]
+            self._emit_move(t, main, depth, need_number)
+            need_number = False
+            for v in node.children[1:]:
+                vt = ("var",) if depth + 1 > 0 else ()
+                t.insert("end", "( ", vt)
+                self._emit_move(t, v, depth + 1, True)
+                self._emit_line(t, v, depth + 1, False)
+                t.insert("end", ") ", vt)
+                need_number = True
+            node = main
+
+    def _emit_move(self, t, node, depth, need_number):
+        vt = ("var",) if depth > 0 else ()
+        if node.turn_before:
+            t.insert("end", f"{node.number}.", ("num",) + vt)
+        elif need_number:
+            t.insert("end", f"{node.number}...", ("num",) + vt)
+        tag = f"n{id(node)}"
+        self._tag_nodes[tag] = node
+        tags = ("mv", tag) + vt + (("cur",) if node is self.game.current else ())
+        t.insert("end", f" {node.san} ", tags)
+        t.insert("end", " ", vt)
+
+    def _node_at(self, event):
+        t = self.moves_txt
+        for tag in t.tag_names(f"@{event.x},{event.y}"):
+            if tag in getattr(self, "_tag_nodes", {}):
+                return self._tag_nodes[tag]
+        return None
+
+    def _moves_click(self, event):
+        node = self._node_at(event)
+        if node is not None and self.mode == "play":
+            self.game.current = node
+            self.refresh_position()
+
+    def _moves_menu(self, event):
+        node = self._node_at(event)
+        if node is None or self.mode != "play":
+            return
+        p = self.pal
+        m = tk.Menu(self.root, tearoff=0, bg=p["panel"], fg=p["fg"], activebackground=p["soft_bg"],
+                    activeforeground=p["soft_fg"], bd=0)
+        is_var = node.parent is not None and node.parent.children[0] is not node
+        m.add_command(label=f"Go to {node.san}", command=lambda: self._go_node(node))
+        m.add_command(label="Make this the main line", command=lambda: self._promote(node),
+                      state="normal" if self._in_variation(node) else "disabled")
+        m.add_separator()
+        m.add_command(label=f"Delete {node.san} and everything after it" + (" (this variation)" if is_var else ""),
+                      command=lambda: self._delete_node(node))
+        m.add_separator()
+        m.add_command(label="Copy the moves up to here", command=lambda: self._copy_line(node))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def _in_variation(self, node):
+        while node.parent is not None:
+            if node.parent.children[0] is not node:
+                return True
+            node = node.parent
+        return False
+
+    def _go_node(self, node):
+        self.game.current = node
+        self.refresh_position()
+
+    def _promote(self, node):
+        self.game.promote(node)
+        self.refresh_position()
+
+    def _delete_node(self, node):
+        n = sum(1 for _ in self._walk(node))
+        if n > 1 and not messagebox.askyesno(APP_NAME, f"Delete {node.san} and the {n - 1} move"
+                                             f"{'s' if n > 2 else ''} after it?"):
+            return
+        self.game.delete(node)
+        self.refresh_position()
+
+    @staticmethod
+    def _walk(node):
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            yield n
+            stack.extend(n.children)
+
+    def _copy_line(self, node):
+        parts = []
+        for k, n in enumerate(node.path()):
+            if n.turn_before:
+                parts.append(f"{n.number}.")
+            elif k == 0:
+                parts.append(f"{n.number}...")
+            parts.append(n.san)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(" ".join(parts))
+        self.set_status("Moves copied to the clipboard.")
+
+    def new_game_clicked(self):
+        if self.game.empty or messagebox.askyesno(
+                APP_NAME, "Start over from the starting position?\n\nThis deletes every move and variation on the "
+                          "board. (Proofs and the Runs list are kept.)"):
+            self.new_game(START_FEN)
+
+    def _confirm_replace(self):
+        return self.game.empty or messagebox.askyesno(
+            APP_NAME, "This starts a new game from a different position, which deletes the current moves and "
+                      "variations.\n\nContinue?")
+
+    def _save_game_soon(self):
+        if getattr(self, "_save_job", None):
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(800, self._save_game)
+
+    def _save_game(self):
+        self._save_job = None
+        save_json(GAME_FILE, self.game.to_json())
+
+    def user_move(self, move):
+        if self.mode == "proof":
+            return self._proof_move(move)
+        self.game.play(move)
+        self.refresh_position()
+
+    def nav(self, where):
+        if self.mode == "proof":
+            return self._proof_nav(where)
+        if self.mode != "play":
+            return
+        g = self.game
+        {"back": g.back, "fwd": g.forward, "start": g.to_start, "end": g.to_end,
+         "up": lambda: g.sibling(-1), "down": lambda: g.sibling(1)}[where]()
+        self.refresh_position()
+
+    def step(self, d):
+        self.nav("fwd" if d > 0 else "back")
+
+    def flip(self):
+        self.board.flip()
+
+    def new_game(self, fen):
+        self.game.reset(fen)
+        self.refresh_position()
+
+    def current_fen(self):
+        return self.v_fen.get().strip()
+
+    def _find_node(self, fen):
+        """A position in the game tree with this FEN (ignoring move counters), or None."""
+        key = " ".join(fen.split()[:4])
+        for n in self._walk(self.game.root):
+            if " ".join(n.fen.split()[:4]) == key:
+                return n
+        return None
+
+    # ---------------- proof explorer
+    def explore_on_board(self):
+        exe = self.exe()
+        if not exe:
+            return
+        if not self.current_proof or not os.path.isfile(self.current_proof):
+            if not self.open_proof():
+                return
+        path = self.current_proof
+        cached = self._proof_cache.get(path)
+        if cached and cached[0] == os.path.getmtime(path):
+            return self._enter_proof(cached[1])
+        if getattr(self, "_proof_loading", None):
+            self._aux_status("Still opening the last proof - one moment.")
+            return
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        pgn = os.path.join(CACHE_DIR, os.path.basename(path) + ".pgn")
+        self.pending_pgnload = (path, pgn)
+        if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and os.path.getmtime(pgn) >= os.path.getmtime(path):
+            return self._index_proof(path, pgn)  # exported before: no need to run provari again
+        self._forget_pgn(pgn)
+        self._aux_status("Reading the proof...")
+        self.write_log("")
+        self.write_log(f"Opening {os.path.basename(path)} for exploring", "head")
+        self._run_aux([exe, "line", path, "--pgn", pgn] + self.tb_read_args(), "pgnload")
+
+    def _forget_pgn(self, pgn):
+        """Close any open proof that reads this export (Windows can't overwrite an open file)."""
+        for key, (_, tree) in list(self._proof_cache.items()):
+            if getattr(tree, "_file", None) and tree._file.name == pgn:
+                tree.close()
+                del self._proof_cache[key]
+
+    def _pgn_loaded(self, rc):
+        path, pgn = self.pending_pgnload
+        if rc != 0 or not os.path.isfile(pgn):
+            self.set_banner("Could not read that proof.", "lose", (self.aux_err or self.aux_out or [""])[-1])
+            self._aux_status("Ready")
+            return
+        self._index_proof(path, pgn)
+
+    def _index_proof(self, path, pgn):
+        size = os.path.getsize(pgn)
+        self._proof_loading = path
+        self._aux_status(f"Opening the proof ({size / 2**20:.0f} MB)...")
+        if not self.runner.busy:  # the progress bar belongs to the search while one runs
+            self.progress.configure(mode="determinate", value=0, maximum=1000)
+
+        def progress(frac):
+            self.runner.q.put(("proofprogress", path, frac))
+
+        def work():
+            try:
+                tree = LazyProof(pgn, path, progress if size > 20 * 2**20 else None)
+                tree.length  # read the first position now, off the window's thread
+                self.runner.q.put(("proof", path, tree))
+            except Exception as e:  # noqa
+                self.runner.q.put(("proof", path, e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _proof_ready(self, path, tree):
+        self._proof_loading = None
+        if not self.runner.busy:
+            self.progress.configure(mode="determinate", value=0)
+        if isinstance(tree, Exception):
+            self.set_banner("Could not read that proof.", "lose", str(tree))
+            self._aux_status("Ready")
+            return
+        self._proof_cache[path] = (os.path.getmtime(path), tree)
+        while len(self._proof_cache) > 3:  # keep the last few open; close the oldest
+            old = next(iter(self._proof_cache))
+            if old == path:
+                break
+            self._proof_cache.pop(old)[1].close()
+        self._trim_pgn_cache(keep={tree._file.name for _, tree in self._proof_cache.values()})
+        self._enter_proof(tree)
+
+    def _trim_pgn_cache(self, keep, max_files=6):
+        """Exports can be hundreds of MB: keep only the most recently used ones."""
+        try:
+            files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".pgn")),
+                           key=os.path.getmtime, reverse=True)
+        except OSError:
+            return
+        for f in files[max_files:]:
+            if f in keep:
+                continue
+            for x in (f, f + ".idx"):
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
+
+    def _enter_proof(self, tree):
+        if self.mode == "edit":
+            self._leave_edit()
+        self.proof_tree, self.pnode = tree, tree.root
+        self.mode = "proof"
+        self.moves_panel.grid_remove()
+        self.proof_panel.grid(row=4, column=0, sticky="ew", pady=(8 if self.compact else 12, 0))
+        self.edit_btn.state(["disabled"])
+        self.banner_explore.grid_forget()
+        who = "White" if tree.attacker else "Black"
+        self.v_proof_title.set(f"{who} wins in {tree.length}  ·  {os.path.basename(tree.path)}")
+        self.set_status("Exploring the proof: play the defender's moves on the board, or click them below.")
+        self._proof_refresh()
+
+    def close_proof(self):
+        self.mode = "play"
+        self.proof_panel.grid_remove()
+        self.moves_panel.grid()
+        self.edit_btn.state(["!disabled"])
+        self.board.allowed = None
+        self.set_status("Ready")
+        self.refresh_position()
+        self.set_banner(self.banner.cget("text"), self.banner_kind, self.banner_detail.cget("text"))
+
+    def _proof_refresh(self):
+        t, n = self.proof_tree, self.pnode
+        b = chess.variant.AtomicBoard(n.fen)
+        attacker_to_move = b.turn == t.attacker
+        self.board.allowed = {c.move for c in n.children} if attacker_to_move else None
+        self.board.show_position(b, n.move)
+        self.v_input.set(b.fen())
+        self.v_fen.set(b.fen())
+        for k, btn in enumerate(self.nav_buttons):
+            ok = (n.parent is not None) if k < 2 else bool(n.children)
+            btn.state(["!disabled"] if ok else ["disabled"])
+        self._render_proof_path()
+        self._render_proof_options(b, attacker_to_move)
+
+    def _render_proof_path(self):
+        t = self.proof_path_txt
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self._ptag_nodes = {}
+        path = self.pnode.path()
+        if not path:
+            t.insert("end", "Start of the proof.", ("hint",))
+        for k, n in enumerate(path):
+            if n.turn_before:
+                t.insert("end", f"{n.number}.", ("num",))
+            elif k == 0:
+                t.insert("end", f"{n.number}...", ("num",))
+            tag = f"p{k}"
+            self._ptag_nodes[tag] = n
+            t.insert("end", f" {n.san} ", ("mv", tag) + (("cur",) if n is self.pnode else ()))
+            t.insert("end", " ")
+        try:
+            t.see("end")
+        except tk.TclError:
+            pass
+        t.configure(state="disabled")
+
+    def _render_proof_options(self, b, attacker_to_move):
+        t, n, tree = self.proof_opts_txt, self.pnode, self.proof_tree
+        att = "White" if tree.attacker else "Black"
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self._otag_nodes = {}
+
+        def row(node, label, value_text, tags=()):
+            tag = f"o{id(node)}"
+            self._otag_nodes[tag] = node
+            t.insert("end", f"  {label}", ("opt", tag) + tags)
+            t.insert("end", f"   {value_text}\n", ("val", tag))
+
+        over = outcome_text(b)
+        if not n.children:
+            if over:
+                t.insert("end", f"✔  {over}.\n", ("good",))
+            else:
+                t.insert("end", "✔  The proof ends here: the tablebases show this position is won for "
+                                f"{att}.\n", ("good",))
+        elif attacker_to_move:
+            t.insert("end", f"{att} to move  ·  wins in {n.value}\n", ("head",))
+            for c in n.children:
+                rest = c.value
+                row(c, f"▶  {c.san}", "the winning move" + (f"  ·  then wins in {rest}" if rest else ""),
+                    ("best",))
+        else:
+            dfd = "Black" if tree.attacker else "White"
+            t.insert("end", f"{dfd} to move  ·  every defence loses (longest: {att} wins in {n.value})\n",
+                     ("head",))
+            for c in sorted(n.children, key=lambda c: -c.value):
+                longest = c is n.children[0]
+                row(c, c.san, f"{att} wins in {c.value}" + ("  ·  longest defence" if longest else ""))
+            others = b.legal_moves.count() - len(n.children)
+            if others > 0:
+                t.insert("end", f"  + {others} other move{'s' if others != 1 else ''}: {att} wins at once\n", ("val",))
+        if getattr(self, "_proof_note", ""):
+            t.insert("end", "\n" + self._proof_note + "\n", ("warn",))
+            self._proof_note = ""
+        t.configure(state="disabled")
+
+    def _proof_click(self, event, txt, mapping):
+        for tag in txt.tag_names(f"@{event.x},{event.y}"):
+            node = getattr(self, mapping, {}).get(tag)
+            if node is not None:
+                self.pnode = node
+                self._proof_refresh()
+                return
+
+    def _proof_move(self, move):
+        for c in self.pnode.children:
+            if c.move == move:
+                self.pnode = c
+                return self._proof_refresh()
+        b = chess.variant.AtomicBoard(self.pnode.fen)
+        att = "White" if self.proof_tree.attacker else "Black"
+        self._proof_note = (f"After {b.san(move)}, {att} wins at once, so the proof doesn't list it.")
+        self._proof_refresh()
+
+    def _proof_nav(self, where):
+        n = self.pnode
+        if where == "back" and n.parent is not None:
+            n = n.parent
+        elif where == "fwd" and n.children:
+            n = n.children[0]
+        elif where == "start":
+            n = self.proof_tree.root
+        elif where == "end":
+            while n.children:
+                n = n.children[0]
+        elif where in ("up", "down") and n.parent is not None and len(n.parent.children) > 1:
+            sib = n.parent.children
+            n = sib[(sib.index(n) + (1 if where == "down" else -1)) % len(sib)]
+        self.pnode = n
+        self._proof_refresh()
+
+    def proof_to_game(self):
+        """Copy the proof line on the board into the move list (as a variation if needed)."""
+        tree = self.proof_tree
+        moves = [n.move for n in self.pnode.path()]
+        start = self._find_node(tree.fen)
+        if start is None:
+            if not self._confirm_replace():
+                return
+            self.game.reset(tree.fen)
+            start = self.game.root
+        self.game.current = self.game.add_line(start, moves)
+        self.close_proof()
+        self.set_status(f"Added {len(moves)} move{'s' if len(moves) != 1 else ''} from the proof to your moves.")
+
+    # ---- inputs: FEN or moves
+    def load_input(self, text=None):
+        text = (self.v_input.get() if text is None else text).strip()
+        if not text:
+            return
+        if self.mode == "edit":
+            return self._edit_load(text)
+        if self.mode == "proof":
+            self.close_proof()
+        if "/" in text.split()[0]:
+            try:
+                chess.variant.AtomicBoard(text)
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, f"That FEN could not be read.\n\n{e}")
+                return
+            node = self._find_node(text)
+            if node is not None:  # already in the move tree: just go there
+                self.game.current = node
+                self.refresh_position()
+            elif self._confirm_replace():
+                self.new_game(text)
+            return
+        # a list of moves, played from the starting position
+        b = chess.variant.AtomicBoard()
+        moves = []
+        text = re.sub(r"\{[^}]*\}|\([^)]*\)|\[[^\]]*\]", " ", text)  # PGN comments, variations, tags
+        for tok in text.replace("\n", " ").split():
+            tok = re.sub(r"^\d+\.+", "", tok).strip()
+            if not tok or tok in ("1-0", "0-1", "1/2-1/2", "*") or re.fullmatch(r"\d+\.*", tok):
+                continue
+            try:
+                m = b.parse_san(tok)
+            except ValueError:
+                try:
+                    m = chess.Move.from_uci(tok)
+                    if m not in b.legal_moves:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showerror(APP_NAME, f"'{tok}' is not a legal move here"
+                                         + (f" (after {len(moves)} moves)." if moves else "."))
+                    return
+            moves.append(m)
+            b.push(m)
+        if " ".join(self.game.root_fen.split()[:4]) != " ".join(START_FEN.split()[:4]):
+            if not self._confirm_replace():
+                return
+            self.game.reset(START_FEN)
+        # added as a line from the start: an existing line is followed, anything new becomes a variation
+        self.game.current = self.game.add_line(self.game.root, moves)
+        self.refresh_position()
+
+    def paste_input(self):
+        try:
+            text = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text:
+            self.v_input.set(" ".join(text.split()) if "/" not in text.split()[0] else text.splitlines()[0])
+            self.load_input()
+
+    def copy_fen(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.current_fen())
+        self.set_status("FEN copied to the clipboard.")
+
+    # ---- board editor
+    def _edit_toggled(self):
+        if self.v_edit.get():
+            self.enter_edit()
+        else:
+            self.done_edit()
+
+    def enter_edit(self):
+        self.mode = "edit"
+        self.v_edit.set(True)
+        self._edit_load(self.current_fen() or START_FEN)
+        self.board.set_mode("edit")
+        self.moves_panel.grid_remove()
+        self.edit_panel.grid(row=4, column=0, sticky="ew", pady=(8 if self.compact else 12, 0))
+        self.refresh_nav()
+
+    def _edit_load(self, fen):
+        try:
+            board, side, castling, ep, half, full = parse_fen(fen)
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, f"That FEN could not be read.\n\n{e}")
+            return
+        self._fen_lock = True
+        self.board.set_board(board)
+        self.v_side.set(side)
+        for k in "KQkq":
+            self.v_castle[k].set(k in castling)
+        self.v_ep.set(ep)
+        self.halfmove, self.fullmove = half, full
+        self._fen_lock = False
+        self.board_changed()
+
+    def done_edit(self):
+        fen = self.v_fen.get().strip()
+        problem = self._position_problem(fen)
+        if problem:
+            messagebox.showwarning(APP_NAME, problem + "\n\nFix the position, or press Cancel to go back.")
+            self.v_edit.set(True)
+            return
+        node = self._find_node(fen)
+        if node is None and not self._confirm_replace():
+            return
+        self._leave_edit()
+        if node is not None:
+            self.game.current = node
+            self.refresh_position()
+        else:
+            self.new_game(fen)
+
+    def cancel_edit(self):
+        self._leave_edit()
+        self.refresh_position()
+
+    def _leave_edit(self):
+        self.mode = "play"
+        self.v_edit.set(False)
+        self.edit_panel.grid_forget()
+        self.moves_panel.grid()
+        self.board.set_mode("play")
+
+    def refresh_nav(self):
+        for b in self.nav_buttons:
+            b.state(["disabled"] if self.mode == "edit" else ["!disabled"])
+
+    def _position_problem(self, fen):
+        """A plain-words reason the position can't be searched, or None."""
+        try:
+            b = chess.variant.AtomicBoard(fen)
+        except ValueError as e:
+            return f"That position could not be read: {e}"
+        st = b.status()
+        checks = [(chess.STATUS_NO_WHITE_KING, "White needs a king."),
+                  (chess.STATUS_NO_BLACK_KING, "Black needs a king."),
+                  (chess.STATUS_TOO_MANY_KINGS, "Each side can only have one king."),
+                  (chess.STATUS_PAWNS_ON_BACKRANK, "Pawns can't stand on the first or last rank."),
+                  (chess.STATUS_OPPOSITE_CHECK, "The side that is not to move is in check - that can't happen."),
+                  (chess.STATUS_BAD_CASTLING_RIGHTS, "The castling rights don't match the kings and rooks."),
+                  (chess.STATUS_INVALID_EP_SQUARE, "The en passant square isn't possible here.")]
+        for flag, msg in checks:
+            if st & flag:
+                return msg
+        return None
+
+    # ---- this PC
+    def _sys_tick(self):
+        busy = self.sys.sample()
+        now = getattr(self.sys, "cpu_now", busy)
+        if now is not None:
+            self.cpu_bar.configure(value=now * 100)
+            self.v_cpu_txt.set(f"{now:.0%} busy")
+        total, avail = self.sys.memory()
+        if total and avail is not None:
+            used = total - avail
+            self.ram_bar.configure(value=used / total * 100)
+            self.v_ram_txt.set(f"{used / 1024:.1f} / {total / 1024:.0f} GB")
+        if not self.runner.busy:  # while our own search runs, the CPU is busy because of us
+            self.update_recommendation()
+        self.root.after(1500, self._sys_tick)
+
+    def update_recommendation(self):
+        if self.v_unlimited.get():
+            seconds, when = None, "with no time limit"
+        else:
+            try:
+                seconds = float(self.v_seconds.get())
+                if seconds <= 0:
+                    raise ValueError
+            except ValueError:
+                return
+            when = f"for a {seconds:g} s search"
+        self.rec = self.sys.recommend(seconds)
+        t, m, _ = self.rec
+        self.v_rec_txt.set(f"{t} thread{'s' if t != 1 else ''}  ·  {_gb(m)} memory  {when}")
+        if self.v_auto.get() and not self.runner.busy:
+            self.v_threads.set(str(t))
+            self.v_memory.set(str(m))
+
+    def apply_recommendation(self):
+        self.update_recommendation()
+        if self.rec:
+            self.v_threads.set(str(self.rec[0]))
+            self.v_memory.set(str(self.rec[1]))
+
+    def _apply_unlimited_state(self):
+        on = self.v_unlimited.get()
+        if on and self.v_seconds.get() != "\u221E":
+            self._saved_seconds = self.v_seconds.get()
+            self.v_seconds.set("\u221E")  # infinity sign while there is no limit
+        elif not on and self.v_seconds.get() == "\u221E":
+            self.v_seconds.set(getattr(self, "_saved_seconds", "") or "30")
+        self.sp_time.state(["disabled"] if on else ["!disabled"])
+        self.update_recommendation()
+
+    def _apply_auto_state(self):
+        state = ["disabled"] if self.v_auto.get() else ["!disabled"]
+        self.sp_threads.state(state)
+        self.sp_memory.state(state)
+        if self.v_auto.get():
+            self.apply_recommendation()
+
+    def board_changed(self):
+        if self._fen_lock:
+            return
+        b = self.board.edit_board
+        # Drop castling rights whose king or rook is no longer at home, so the FEN stays valid.
+        need = {"K": (60, "K", 63, "R"), "Q": (60, "K", 56, "R"), "k": (4, "k", 7, "r"), "q": (4, "k", 0, "r")}
+        for k, (ks, kp, rs, rp) in need.items():
+            if self.v_castle[k].get() and not (b[ks] == kp and b[rs] == rp):
+                self.v_castle[k].set(False)
+        castling = "".join(k for k in "KQkq" if self.v_castle[k].get()) or "-"
+        ep = self.v_ep.get().strip() or "-"
+        if ep != "-" and not re.fullmatch(r"[a-h][36]", ep):
+            ep = "-"
+        fen = f"{board_to_placement(b)} {self.v_side.get()} {castling} {ep} {self.halfmove} {self.fullmove}"
+        self.v_fen.set(fen)
+        if self.mode == "edit":
+            self.v_input.set(fen)
+
+    def clear_board(self):
+        self._edit_load("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
+
+
+    # ---- helpers
+    def exe(self):
+        path = self.v_exe.get().strip().strip('"')
+        if not path or not os.path.isfile(path):
+            path = find_provari()
+            if path:
+                self.v_exe.set(path)
+        if not path or not os.path.isfile(path):
+            messagebox.showerror(APP_NAME, "Could not find provari.exe.\n\nOpen the Settings tab and "
+                                           "use Browse... to point at it.")
+            self.nb.select(3)
+            return None
+        return path
+
+    def tb_read_args(self):
+        """Tablebases for reading a proof (line / PGN): proofs that end in tablebase wins need them,
+        whether or not the search switch is on."""
+        dirs = [d for d in self.v_tb.get().strip().split(TB_SEP) if d and os.path.isdir(d)]
+        if not dirs:
+            found = find_tablebases()
+            dirs = [d for d in found.split(TB_SEP) if d]
+        return ["--tablebases", TB_SEP.join(dirs)] if dirs else []
+
+    def tb_args(self):
+        tb = self.v_tb.get().strip()
+        if self.v_use_tb.get() and tb:
+            return ["--tablebases", tb]
+        return []
+
+    def _int(self, var, name, lo=None, allow_blank=False):
+        txt = var.get().strip()
+        if not txt and allow_blank:
+            return None
+        try:
+            val = float(txt) if name == "Time" else int(txt)
+        except ValueError:
+            raise ValueError(f"{name} must be a number.")
+        if lo is not None and val < lo:
+            raise ValueError(f"{name} must be at least {lo}.")
+        return val
+
+    def write_log(self, text, tag=None):
+        self.log.configure(state="normal")
+        self.log.insert("end", text + "\n", (tag,) if tag else ())
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log.get("1.0", "end").strip())
+        self.set_status("Output copied to the clipboard.")
+
+    def set_status(self, text):
+        self.v_status.set(text)
+
+    def set_banner(self, text, kind="info", detail=""):
+        self.banner_kind = kind
+        bg, fg, stripe = self.pal["banner"].get(kind, self.pal["banner"]["info"])
+        self.banner_box.configure(bg=bg)
+        self.banner_stripe.configure(bg=stripe)
+        self.banner.configure(text=text, bg=bg, fg=fg)
+        self.banner_detail.configure(text=detail, bg=bg, fg=fg)
+        if detail:
+            self.banner_detail.grid(row=1, column=1, sticky="ew", pady=(0, 10))
+        else:
+            self.banner_detail.grid_forget()
+        if kind == "win" and self.current_proof and os.path.isfile(self.current_proof) and self.mode != "proof":
+            self.banner_explore.grid(row=0, column=2, rowspan=2, sticky="e", padx=10)
+        else:
+            self.banner_explore.grid_forget()
+
+    def _busy(self, busy):
+        state = "disabled" if busy else "normal"
+        for b in (self.btn_solve, self.btn_check, self.btn_apply):
+            b.configure(state=state)
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+
+    def _cmd_text(self, args):
+        def q(a):
+            return f'"{a}"' if (" " in a or ";" in a) else a
+        return "> " + " ".join(q(os.path.basename(a) if i == 0 else a) for i, a in enumerate(args))
+
+    def _run_aux(self, args, tag):
+        """Run a quick read-only provari command (line, PGN export) - also while a search is running."""
+        if self.aux.busy:
+            self._aux_status("Still reading the last proof - one moment.")
+            return False
+        self.aux_out, self.aux_err = [], []
+        self._aux_last = (list(args), tag)
+        if tag != "line":
+            self.write_log(self._cmd_text(args), "cmd")
+        try:
+            self.aux.start(args, tag)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not start provari:\n{e}")
+            return False
+        return True
+
+    def _aux_status(self, text):
+        """Status text for proof reading; while a search runs, its live status line has priority."""
+        if not self.runner.busy:
+            self.set_status(text)
+
+    def _aux_finished(self, tag, rc):
+        self.aux.proc = None
+        out, err = "\n".join(self.aux_out), "\n".join(self.aux_err)
+        args = self._aux_last[0] if getattr(self, "_aux_last", None) else []
+        if rc != 0 and "--tablebases" in args and re.search(r"no option|unknown option", err + out, re.I):
+            # this provari's line command takes no --tablebases: try again without it
+            k = args.index("--tablebases")
+            return self._run_aux(args[:k] + args[k + 2:], tag)
+        if rc != 0 and re.search(r"needs the tablebases", err + out):
+            need = re.search(r"needs the tablebases up to (\d+)", err + out)
+            msg = ("This proof ends in tablebase wins, so reading it needs the Atomic tablebases"
+                   + (f" (up to {need.group(1)} pieces)" if need else "") + ". Set their folder on the Settings tab.")
+            if tag == "line":
+                self._explore_set(msg + "\n", "err")
+            else:
+                self.set_banner("Could not read that proof.", "lose", msg)
+            if tag == "pgnload" and not self.runner.busy:
+                self.progress.stop()
+            self._aux_status("Ready")
+            return
+        if tag == "line":
+            if rc == 0 and out.strip():
+                self._explore_set(out.rstrip() + "\n")
+            else:
+                self._explore_set((err or out or f"provari exited with code {rc}").rstrip() + "\n", "err")
+        elif tag == "pgnload":
+            self._pgn_loaded(rc)
+            return
+        elif tag == "pgn":
+            if rc == 0 and os.path.isfile(getattr(self, "pending_pgn", "")):
+                self.write_log(f"PGN written to {self.pending_pgn}", "good")
+                if not self.runner.busy:
+                    self.set_banner(f"PGN saved: {os.path.basename(self.pending_pgn)}", "win")
+            else:
+                self.write_log(f"PGN export failed (code {rc}).", "err")
+        self._aux_status("Ready")
+
+    def _run(self, args, tag, budget=None):
+        if self.runner.busy:
+            messagebox.showinfo(APP_NAME, "provari is already running. Press Stop first.")
+            return False
+        self.out_lines, self.err_lines = [], []
+        self.current_run = tag
+        self.run_started = time.time()
+        self.run_budget = budget
+        self.last_status = ""
+        if tag == "prove":
+            keep_awake(True)
+        self.progress.configure(mode="determinate" if budget else "indeterminate", value=0)
+        if not budget:
+            self.progress.start(15)
+        self.write_log(self._cmd_text(args), "cmd")
+        try:
+            self.runner.start(args, tag)
+        except OSError as e:
+            self.progress.stop()
+            self.write_log(f"Could not start provari: {e}", "err")
+            messagebox.showerror(APP_NAME, f"Could not start provari:\n{e}")
+            return False
+        self._busy(True)
+        return True
+
+    # ---- actions
+    def solve(self):
+        exe = self.exe()
+        if not exe:
+            return
+        fen = self.current_fen()
+        problem = self._position_problem(fen)
+        if problem:
+            messagebox.showwarning(APP_NAME, problem)
+            return
+        if self.v_auto.get():
+            self.apply_recommendation()
+        try:
+            unlimited = self.v_unlimited.get()
+            seconds = UNLIMITED_SECONDS if unlimited else self._int(self.v_seconds, "Time", 0.1)
+            threads = self._int(self.v_threads, "Threads", 1)
+            memory = self._int(self.v_memory, "Memory", 16, allow_blank=True)
+            most = self._int(self.v_most, "Max moves", 1, allow_blank=True)
+        except ValueError as e:
+            messagebox.showwarning(APP_NAME, str(e))
+            return
+        if unlimited and not memory:
+            # Without --memory provari sizes memory from the budget, which would be enormous.
+            memory = self.sys.recommend(None)[1]
+        att = self.v_attacker.get()
+        board_turn = fen.split()[1] if len(fen.split()) > 1 else "w"
+        who = {"Side to move": "White" if board_turn == "w" else "Black"}.get(att, att)
+        self.job = {"exe": exe, "fen": fen, "seconds": seconds, "threads": threads, "memory": memory,
+                    "attacker": att, "who": who, "unlimited": unlimited, "tb": self.tb_args(),
+                    "shorten": self.v_shorten.get()}
+        # With no time limit, "shorter wins" chains searches: each win is saved, then the next search
+        # looks only for wins at least one move shorter, until none exists or you press Stop.
+        self.chain = {"best": None, "proof": None, "line": "", "start": time.time()} \
+            if (unlimited and self.v_shorten.get()) else None
+        self.save_settings()
+        self.nb.select(0)
+        self.write_log("")
+        self.write_log(f"Proving  {fen}", "head")
+        if self._launch_prove(most):
+            if unlimited:
+                self.set_banner(f"Searching for a forced win for {who}...  (no time limit)", "run",
+                                "Runs until it finds a win, proves there is none, or fills its memory "
+                                f"({_gb(memory)}). Press Stop to end it sooner.")
+            else:
+                self.set_banner(f"Searching for a forced win for {who}...  (up to {seconds:g} s)", "run")
+            self.set_status("Starting...")
+
+    def _launch_prove(self, most):
+        j = self.job
+        os.makedirs(PROOFS_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.pending_proof = os.path.join(PROOFS_DIR, f"proof-{stamp}.pvr")
+        self.pending_fen = j["fen"]
+        self.pending_most = most
+        args = [j["exe"], "prove", j["fen"], "--seconds", f"{j['seconds']:.10g}", "--threads", str(j["threads"]),
+                "--proofs", self.pending_proof, "--progress", "1"]
+        if j["memory"]:
+            args += ["--memory", str(j["memory"])]
+            total, _ = self.sys.memory()
+            if total and j["memory"] > total * 0.5:  # provari caps all searches at half the RAM by default
+                args += ["--max-memory", str(j["memory"])]
+        if j["attacker"] in ("White", "Black"):
+            args += ["--attacker", j["attacker"].lower()]
+        if most:
+            args += ["--most", str(most)]
+        if j["shorten"] and not j["unlimited"]:
+            args.append("--shorten")
+        args += j["tb"]
+        return self._run(args, "prove", budget=None if j["unlimited"] else float(j["seconds"]))
+
+    def stop(self):
+        if self.runner.busy:
+            self.runner.stop()
+            self.set_status("Stopping...")
+
+    def check_proof(self):
+        exe = self.exe()
+        if not exe:
+            return
+        if not self.current_proof or not os.path.isfile(self.current_proof):
+            if not self.open_proof():
+                return
+        self.nb.select(0)
+        self.write_log("")
+        self.write_log(f"Verifying  {self.current_proof}", "head")
+        if self._run([exe, "check", self.current_proof] + self.tb_args(), "check"):
+            self.set_banner("Verifying the proof with provari's independent checker...", "run")
+
+    def explore(self):
+        exe = self.exe()
+        if not exe:
+            return
+        if not self.current_proof or not os.path.isfile(self.current_proof):
+            if not self.open_proof():
+                return
+        args = [exe, "line", self.current_proof]
+        moves = " ".join(self.v_moves.get().split())
+        if moves:
+            args.append(moves)
+        args += self.tb_read_args()
+        self.nb.select(1)
+        self._explore_set(f"Loading{' after ' + moves if moves else ''}...\n")
+        self._run_aux(args, "line")
+
+    def explore_back(self):
+        moves = self.v_moves.get().split()
+        self.v_moves.set(" ".join(moves[:-1]))
+        self.explore()
+
+    def explore_root(self):
+        self.v_moves.set("")
+        self.explore()
+
+    def _explore_dclick(self, e):
+        idx = self.explore_txt.index(f"@{e.x},{e.y}")
+        line = self.explore_txt.get(f"{idx} linestart", f"{idx} lineend")
+        col = int(idx.split(".")[1])
+        # find the token under the cursor
+        start = col
+        while start > 0 and not line[start - 1].isspace():
+            start -= 1
+        end = col
+        while end < len(line) and not line[end].isspace():
+            end += 1
+        tok = line[start:end].strip(",;:()[]")
+        tok = re.sub(r"^\d+\.(\.\.)?", "", tok)  # drop move numbers like 12. or 12...
+        if tok and (SAN_RE.match(tok) or UCI_RE.match(tok)):
+            self.v_moves.set((self.v_moves.get().strip() + " " + tok).strip())
+            self.explore()
+        return "break"
+
+    def _explore_set(self, text, tag=None):
+        self.explore_txt.configure(state="normal")
+        self.explore_txt.delete("1.0", "end")
+        self.explore_txt.insert("end", text, (tag,) if tag else ())
+        self.explore_txt.configure(state="disabled")
+
+    def export_pgn(self):
+        exe = self.exe()
+        if not exe:
+            return
+        if not self.current_proof or not os.path.isfile(self.current_proof):
+            if not self.open_proof():
+                return
+        base = os.path.splitext(os.path.basename(self.current_proof))[0]
+        path = filedialog.asksaveasfilename(title="Export proof tree as PGN", defaultextension=".pgn",
+                                            initialdir=os.path.dirname(self.current_proof),
+                                            initialfile=base + ".pgn", filetypes=[("PGN files", "*.pgn")])
+        if not path:
+            return
+        self.pending_pgn = path
+        self.nb.select(0)
+        self.write_log("")
+        self.write_log(f"Exporting PGN to {path}", "head")
+        self._run_aux([exe, "line", self.current_proof, "--pgn", path] + self.tb_read_args(), "pgn")
+
+    def show_version(self):
+        exe = self.exe()
+        if exe:
+            self.nb.select(0)
+            self._run([exe, "version"], "version")
+
+    def open_proof(self):
+        path = filedialog.askopenfilename(title="Open a provari proof",
+                                          initialdir=PROOFS_DIR if os.path.isdir(PROOFS_DIR) else APP_DIR,
+                                          filetypes=[("provari proofs", "*.pvr *.jsonl"), ("All files", "*.*")])
+        if not path:
+            return False
+        self.set_proof(path)
+        return True
+
+    def set_proof(self, path):
+        self._set_proof(path)
+        if self.banner_kind == "win":  # offer "Explore on board" next to the result
+            self.set_banner(self.banner.cget("text"), "win", self.banner_detail.cget("text"))
+
+    def _set_proof(self, path):
+        self.current_proof = path
+        self.v_proof_label.set(f"Proof: {path}")
+        self.v_moves.set("")
+
+    def open_proofs(self):
+        os.makedirs(PROOFS_DIR, exist_ok=True)
+        open_in_explorer(PROOFS_DIR)
+
+    def browse_tb(self):
+        d = filedialog.askdirectory(title="Folder with Atomic tablebases (.atbw files)",
+                                    initialdir=PARENT_DIR)
+        if d:
+            cur = self.v_tb.get().strip()
+            d = os.path.normpath(d)
+            if cur and d not in cur.split(TB_SEP) and messagebox.askyesno(
+                    APP_NAME, "Add this folder to the existing tablebase folders?\n(No replaces them.)"):
+                self.v_tb.set(cur + TB_SEP + d)
+            else:
+                self.v_tb.set(d)
+            self.v_use_tb.set(True)
+
+    def browse_exe(self):
+        p = filedialog.askopenfilename(title="Find provari", initialdir=PARENT_DIR,
+                                       filetypes=[("provari", EXE_NAME), ("Programs", "*.exe"), ("All files", "*.*")])
+        if p:
+            self.v_exe.set(os.path.normpath(p))
+            self.save_settings()
+
+    def autodetect(self):
+        exe, tb = find_provari(), find_tablebases()
+        if exe:
+            self.v_exe.set(exe)
+        if tb:
+            self.v_tb.set(tb)
+        messagebox.showinfo(APP_NAME, f"provari: {exe or 'not found'}\nTablebases: {tb or 'not found'}")
+
+    # ---- history
+    def _refresh_history(self):
+        self.hist.delete(*self.hist.get_children())
+        for i, h in enumerate(reversed(self.history)):
+            self.hist.insert("", "end", iid=str(len(self.history) - 1 - i),
+                             values=(h.get("when", ""), h.get("result", ""), h.get("fen", "")))
+
+    def _add_history(self, result, proof):
+        self.history.append({"when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                             "fen": self.pending_fen, "result": result, "proof": proof or ""})
+        self.history = self.history[-300:]
+        save_json(HISTORY_FILE, self.history)
+        self._refresh_history()
+
+    def _hist_open(self, _e=None):
+        sel = self.hist.selection()
+        if not sel:
+            return
+        h = self.history[int(sel[0])]
+        if self.mode == "edit":
+            self._leave_edit()
+        if self.mode == "proof":
+            self.close_proof()
+        fen = h.get("fen", START_FEN)
+        node = self._find_node(fen)
+        if node is not None:
+            self.game.current = node
+            self.refresh_position()
+        elif self._confirm_replace():
+            try:
+                self.new_game(fen)
+            except ValueError:
+                return
+        else:
+            return
+        if h.get("proof") and os.path.isfile(h["proof"]):
+            self.set_proof(h["proof"])
+            self.set_banner(f"Loaded from history: {h.get('result', '')}", "info")
+        else:
+            self.set_banner(f"Loaded from history: {h.get('result', '')}  (no proof file)", "info")
+
+    def clear_history(self):
+        if messagebox.askyesno(APP_NAME, "Clear the history list? (Proof files are kept.)"):
+            self.history = []
+            save_json(HISTORY_FILE, self.history)
+            self._refresh_history()
+
+    # ---- process output
+    def _poll(self):
+        try:
+            while True:
+                msg = self.runner.q.get_nowait()
+                kind = msg[0]
+                if kind == "status":
+                    self.set_status(msg[2][:160])
+                    if self.current_run == "prove":
+                        self.last_status = msg[2]
+                elif kind == "line":
+                    _, stream, text = msg
+                    (self.out_lines if stream == "out" else self.err_lines).append(text)
+                    if self.current_run not in ("line", "pgnload"):
+                        self.write_log(text, "err" if stream == "err" and self._looks_error(text) else None)
+                elif kind == "done":
+                    self._finished(msg[1], msg[2])
+                elif kind == "proof":
+                    self._proof_ready(msg[1], msg[2])
+                elif kind == "proofprogress":
+                    self._aux_status(f"Opening the proof... {msg[2]:.0%}")
+                    if not self.runner.busy:
+                        self.progress.configure(value=msg[2] * 1000)
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                msg = self.aux.q.get_nowait()
+                if msg[0] == "line":
+                    (self.aux_out if msg[1] == "out" else self.aux_err).append(msg[2])
+                elif msg[0] == "done":
+                    self._aux_finished(msg[1], msg[2])
+        except queue.Empty:
+            pass
+        if self.runner.busy:
+            el = time.time() - (self.chain["start"] if self.chain else self.run_started)
+            if self.run_budget:
+                self.progress.configure(value=min(1000, el / self.run_budget * 1000))
+                self.v_elapsed.set(f"{el:5.0f} / {self.run_budget:g} s")
+            else:
+                self.v_elapsed.set(fmt_duration(el))
+        self.root.after(100, self._poll)
+
+    @staticmethod
+    def _looks_error(text):
+        t = text.lower()
+        return "error" in t or "cannot" in t or "bad " in t or "unknown" in t
+
+    def _finished(self, tag, rc):
+        stopped = self.runner.stopped
+        self.runner.proc = None
+        keep_awake(False)
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0 if stopped else 1000)
+        self._busy(False)
+        out = "\n".join(self.out_lines)
+        err = "\n".join(self.err_lines)
+        both = out + "\n" + err
+        el = self.run_elapsed = time.time() - self.run_started
+        self.v_elapsed.set(fmt_duration(el))
+        if tag == "prove":
+            self._finish_prove(rc, out, err, both, stopped)
+        elif tag == "check":
+            self._finish_check(rc, both, stopped)
+        elif tag == "line":
+            if rc == 0 and out.strip():
+                self._explore_set(out.rstrip() + "\n")
+            else:
+                self._explore_set((err or out or f"provari exited with code {rc}").rstrip() + "\n", "err")
+            self.set_status("Ready")
+        elif tag == "pgnload":
+            self._pgn_loaded(rc)
+        elif tag == "pgn":
+            if rc == 0 and os.path.isfile(getattr(self, "pending_pgn", "")):
+                self.write_log(f"PGN written to {self.pending_pgn}", "good")
+                self.set_banner(f"PGN saved: {os.path.basename(self.pending_pgn)}", "win")
+            else:
+                self.write_log(f"PGN export failed (code {rc}).", "err")
+            self.set_status("Ready")
+        else:
+            self.set_status("Ready")
+
+    def _finish_prove(self, rc, out, err, both, stopped):
+        proof = self.pending_proof if os.path.isfile(self.pending_proof) else None
+        m_win = re.search(r"\b(White|Black) (?:mates in \d+|wins within \d+ moves?)(?:, shortened from \d+)?", both)
+        m_len = re.search(r"\b(?:mates in|wins within) (\d+)", both)
+        m_long = re.search(r"Longest line:\s*(.+)", both)
+        m_nowin = re.search(r"\b(White|Black) has no win[^,.\n]*", both)
+        m_notfound = re.search(r"No win found for[^\n]*", both)
+        m_over = re.search(r"The game is over:[^\n]*", both)
+        m_hard = re.search(r"Hardest line:\s*(.+)", both)
+        m_full = re.search(r"filled (their|its) memory", both)
+        took = fmt_duration(self.run_elapsed)
+
+        if m_win and proof and m_len:  # name the file after the win's length, e.g. proof-...-in15.pvr
+            named = proof[:-4] + f"-in{m_len.group(1)}.pvr"
+            try:
+                os.replace(proof, named)
+                proof = named
+            except OSError:
+                pass
+
+        if self.chain is not None:
+            if self._chain_step(stopped, proof, m_win, m_len, m_long, m_nowin, m_full, took):
+                return
+
+        if stopped:
+            detail = f"Last progress: {self.last_status}" if self.last_status else ""
+            self.set_banner(f"Stopped after {took} - no win found yet. (A stopped search writes no proof.)",
+                            "warn", detail)
+            self.write_log(f"Stopped by you after {took}." + (f"  Last progress: {self.last_status}"
+                                                               if self.last_status else ""), "err")
+            result = f"Stopped after {took}"
+        elif m_win:
+            head = m_win.group(0).strip()
+            detail = f"Line: {m_long.group(1).strip()}" if m_long else ""
+            self.set_banner(f"\u2714  {head}", "win", detail)
+            result = head
+            if proof:
+                self.set_proof(proof)
+                self.write_log(f"Proof saved: {proof}   (Proof tab: verify / explore / PGN)", "good")
+        elif m_nowin:
+            result = m_nowin.group(0).strip()
+            self.set_banner(f"\u2716  {result} - provari proved there is no forced win.", "lose")
+        elif m_over:
+            result = m_over.group(0).strip()
+            self.set_banner(result, "info")
+        elif m_full:
+            result = f"Memory full after {took}"
+            detail = f"Hardest line: {m_hard.group(1).strip()}" if m_hard else (
+                f"Last progress: {self.last_status}" if self.last_status else "")
+            self.set_banner(f"The search filled its memory after {took} without "
+                            "finding a win. Close other programs or raise Memory to search further.", "warn", detail)
+        elif m_notfound:
+            result = "No win found in time"
+            detail = f"Hardest line: {m_hard.group(1).strip()}" if m_hard else ""
+            self.set_banner("No win found within the time budget. Try more time, threads or memory.", "warn", detail)
+        elif rc != 0:
+            msg = (err.strip() or out.strip() or f"exit code {rc}").splitlines()[-1]
+            result = "Error"
+            self.set_banner(f"provari reported a problem: {msg}", "lose")
+        else:
+            result = (out.strip().splitlines() or ["Finished"])[0][:120]
+            self.set_banner(result, "info")
+        self._add_history(result, proof)  # stopped runs are kept in the history too
+        self.set_status("Ready")
+
+    def _chain_step(self, stopped, proof, m_win, m_len, m_long, m_nowin, m_full, took):
+        """One search of a 'keep looking for shorter wins' chain has ended. True if handled here."""
+        c = self.chain
+        who = self.job["who"]
+        total = fmt_duration(time.time() - c["start"])
+        if not stopped and m_win and m_len and proof:
+            n = int(m_len.group(1))
+            c.update(best=n, proof=proof, line=m_long.group(1).strip() if m_long else "", head=m_win.group(0).strip())
+            self.set_proof(proof)
+            self.write_log(f"Win in {n} saved: {proof}", "good")
+            self._add_history(f"{c['head']}  (searching for shorter)", proof)
+            if n <= 1:
+                return self._chain_end(f"\u2714  {c['head']} - it can't get any shorter.", "Shortest possible")
+            self.set_banner(f"\u2714  {c['head']}  -  saved. Looking for a win in {n - 1} moves or fewer...", "win",
+                            f"Line: {c['line']}" if c["line"] else "")
+            self.write_log(f"Looking for a win in at most {n - 1} moves...", "head")
+            self._launch_prove(n - 1)
+            return True
+        if c["best"] is None:
+            self.chain = None
+            return False  # no win found at all: report it the normal way
+        n = c["best"]
+        if stopped:
+            return self._chain_end(f"\u2714  {c['head']}  (the shortest found - stopped after {total})",
+                                   f"Shortest found: {n} (stopped)")
+        if m_nowin:
+            return self._chain_end(f"\u2714  {c['head']}  -  the shortest win: provari proved {who} has no win "
+                                   f"in {n - 1} moves or fewer.", f"Shortest win: {n} (proven)")
+        if m_full:
+            return self._chain_end(f"\u2714  {c['head']}  -  the shortest found. The search for a shorter win "
+                                   f"filled its memory after {took}.", f"Shortest found: {n} (memory full)")
+        return self._chain_end(f"\u2714  {c['head']}  -  the shortest found.", f"Shortest found: {n}")
+
+    def _chain_end(self, banner, result):
+        c = self.chain
+        self.chain = None
+        self.set_banner(banner, "win", f"Line: {c['line']}" if c.get("line") else "")
+        if c.get("proof"):
+            self.set_proof(c["proof"])
+            self.write_log(f"Best proof: {c['proof']}   (Proof tab: verify / explore / PGN)", "good")
+        self._add_history(f"{c['head']}  -  {result}", c.get("proof"))
+        self.set_status("Ready")
+        return True
+
+    def _finish_check(self, rc, both, stopped):
+        if stopped:
+            self.set_banner("Verification stopped.", "warn")
+            self.set_status("Ready")
+            return
+        valid = None
+        for line in both.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    d = json.loads(line)
+                    if "valid" in d:
+                        valid = d["valid"]
+                except Exception:
+                    pass
+        if valid is None and rc == 0:
+            valid = True
+        if valid is True:
+            self.set_banner("✔  Proof verified - the win is correct.", "win")
+        elif valid is False:
+            self.set_banner("✖  The checker rejected this proof.", "lose")
+        else:
+            self.set_banner("The checker could not decide (missing tablebases, or the proof is too large "
+                            "for its limits).", "warn")
+        self.set_status("Ready")
+
+    # ---- start / close
+    def _startup_checks(self):
+        self._title_bar(self.v_theme.get() == "dark")
+        if not self.v_exe.get() or not os.path.isfile(self.v_exe.get()):
+            self.set_banner("provari.exe was not found. Open the Settings tab and point to it.", "warn")
+        else:
+            tb = self.v_tb.get()
+            self.write_log(f"provari: {self.v_exe.get()}", "cmd")
+            self.write_log(f"Tablebases: {tb if tb else 'none found (optional)'}", "cmd")
+            self.write_log(f"Proofs folder: {PROOFS_DIR}", "cmd")
+
+    def save_settings(self):
+        secs = self.v_seconds.get()
+        if secs == "\u221E":
+            secs = getattr(self, "_saved_seconds", "30")
+        s = {"exe": self.v_exe.get(), "seconds": secs, "threads": self.v_threads.get(),
+             "memory": self.v_memory.get(), "attacker": self.v_attacker.get(), "most": self.v_most.get(),
+             "shorten": self.v_shorten.get(), "unlimited": self.v_unlimited.get(), "use_tb": self.v_use_tb.get(), "tb": self.v_tb.get(),
+             "fen": self.v_fen.get(), "proof": self.current_proof or "", "auto": self.v_auto.get(),
+             "theme": self.v_theme.get(), "board_theme": self.v_board_theme.get(),
+             "settings_open": self.v_settings_open.get(), "layout_version": 4}
+        try:
+            if self.root.state() == "normal":
+                s["geometry"] = self.root.geometry()
+            else:
+                s["geometry"] = self.settings.get("geometry", "")
+        except Exception:
+            pass
+        self.settings = s
+        save_json(SETTINGS_FILE, s)
+
+    def on_close(self):
+        if self.runner.busy:
+            if not messagebox.askyesno(APP_NAME, "provari is still running. Stop it and quit?"):
+                return
+            self.runner.stop()
+        self.aux.stop()
+        for _, tree in self._proof_cache.values():
+            tree.close()
+        self.save_settings()
+        self._save_game()
+        self.root.destroy()
+
+
+def main():
+    if IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("provari.gui")
+        except Exception:
+            pass
+    root = tk.Tk()
+    root.minsize(1000, 660)
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

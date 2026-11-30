@@ -1,0 +1,2 @@
+Chess pieces: "cburnett" set by Colin M.L. Burnett (as used by Lichess),
+licensed GPLv2+ / BSD / GFDL. Rendered from python-chess's SVGs.
