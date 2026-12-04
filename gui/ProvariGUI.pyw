@@ -784,8 +784,10 @@ class LazyNode:
     @property
     def children(self):
         if self._children is None:
-            b = chess.variant.AtomicBoard(self.fen)
-            self._children = [LazyNode(self.tree, self, san, cont, comment, b.turn, b.fullmove_number)
+            # the side to move here and the move number, without setting up a board
+            turn = not self.turn_before
+            number = self.number + (1 if self.parent is not None and self.turn_before == chess.BLACK else 0)
+            self._children = [LazyNode(self.tree, self, san, cont, comment, turn, number)
                               for san, comment, cont in self.tree.read_moves(self.cont)]
         return self._children
 
@@ -1969,11 +1971,15 @@ class ShareJob(threading.Thread):
         s.setdefault("finished", False)
         s.setdefault("light_ok", [])     # positions whose short defences may now be queued one by one
         self.solved, self.split = set(s["solved"]), set(s["split"])
+        self.light_ok = set(s["light_ok"])  # (the list is what's saved; this answers "is it in there" quickly)
         self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
         self.offline = False     # previews: no lookups beyond the starting position
         self.capped = False      # a preview stopped looking things up at PREVIEW_LOOKUPS
         self.lookups = 0
         self.dirty = set()       # keys to ask about again next round (something below them changed)
+        self.canon = {}          # key -> the one node that stands for a position (the PGN repeats transpositions)
+        self.kids = {}           # key -> [(uci, node)]: a position's proof moves, each to its one node
+        self.seen = {}           # key -> this round's result for a position already visited
         return s
 
     def save(self):
@@ -2038,35 +2044,83 @@ class ShareJob(threading.Thread):
             except Exception:
                 pass
 
+    def _kids(self, node):
+        """A position's proof moves, [(uci, child)], each child the one node kept for its position.
+
+        provari's PGN writes a proof out as a tree, repeating everything below a position each time
+        a line transposes into it: a big proof's tree can hold many times its positions. The share
+        works on the positions themselves, each read once."""
+        k = pos_key(node.fen)
+        got = self.kids.get(k)
+        if got is None:
+            b = chess.variant.AtomicBoard(node.fen)
+            for c in node.children:
+                if c._fen is None:  # one board for all the moves, rather than one per move
+                    mv = b.parse_san(c.san)
+                    b.push(mv)
+                    c._move, c._fen = mv, b.fen()
+                    b.pop()
+            node.value  # worked out from the children before they are swapped for the kept nodes
+            got, kept = [], []
+            for c in node.children:
+                ck = pos_key(c._fen)
+                one = self.canon.setdefault(ck, c)
+                got.append((c._move.uci(), one))
+                kept.append(one)
+            node._children = kept  # the repeated copies (and everything they would read) are let go
+            self.kids[k] = got
+        return got
+
     def _plan(self):
         """Count the positions the share needs: every proof position down to the ones of mate in
         <= reach (whose own subtrees AtomicDB's workers search by themselves)."""
-        self.weight = {}
-        order, stack = [], [self.tree.root]
+        root = self.tree.root
+        self.canon[pos_key(root.fen)] = root
+        self.planned, stack = {pos_key(root.fen)}, [root]
         while stack:
             n = stack.pop()
-            order.append(n)
             if n.value > self.reach:
-                stack.extend(n.children)
-        depth = {id(self.tree.root): 1}
-        for n in order:
-            if n.value > self.reach:
-                for c in n.children:
-                    depth[id(c)] = depth[id(n)] + 1
-        self.levels = max(depth.values())
-        for n in reversed(order):
-            self.weight[id(n)] = 1 + (sum(self.weight[id(c)] for c in n.children) if n.value > self.reach else 0)
-        self.total = self.weight[id(self.tree.root)]
+                for _, c in self._kids(n):
+                    ck = pos_key(c.fen)
+                    if ck not in self.planned:
+                        self.planned.add(ck)
+                        stack.append(c)
+        # the longest chain of positions, start to end
+        depth = {}
+
+        def longest(n):
+            k = pos_key(n.fen)
+            d = depth.get(k)
+            if d is None:
+                depth[k] = 1  # (a proof has no cycles; this only guards against a bad file)
+                d = 1 + max((longest(c) for _, c in self._kids(n)), default=0) if n.value > self.reach else 1
+                depth[k] = d
+            return d
+        old = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old, 20000))
+        try:
+            self.levels = longest(root)
+        finally:
+            sys.setrecursionlimit(old)
+        self.total = len(self.planned)
         self.emit(plan=self.total, length=self.tree.length)
 
     def _progress(self):
-        done, stack = 0, [self.tree.root]
+        # positions still needed: the planned ones reachable from the start without passing a solved one
+        left, stack, seen = 0, [self.tree.root], {pos_key(self.tree.root.fen)}
         while stack:
             n = stack.pop()
-            if pos_key(n.fen) in self.solved:
-                done += self.weight.get(id(n), 1)
-            elif n.value > self.reach or pos_key(n.fen) in self.split:
-                stack.extend(c for c in n.children if id(c) in self.weight)
+            k = pos_key(n.fen)
+            if k in self.solved:
+                continue
+            left += 1
+            if n.value > self.reach or k in self.split:
+                for _, c in self._kids(n):
+                    ck = pos_key(c.fen)
+                    if ck in self.planned and ck not in seen:
+                        seen.add(ck)
+                        stack.append(c)
+        done = self.total - left
         req = self.state["requested"]
         now = time.time()
         self.samples = [(t, d) for t, d in self.samples if now - t < 3 * 3600] + [(now, done)]
@@ -2093,6 +2147,7 @@ class ShareJob(threading.Thread):
         self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
         self.deferred_parents, self.absent, self.to_send_keys = set(), set(), set()
         self.known_deep = 0
+        self.seen = {}
         self.root_status = self._visit(self.tree.root, None)
         if self.known_deep and not self.dry_run:
             self.log(f"Skipped {self.known_deep} position{'s' if self.known_deep != 1 else ''} AtomicDB has already "
@@ -2160,8 +2215,18 @@ class ShareJob(threading.Thread):
         self.to_send_keys.add(k)
         self.to_send.append((k, fen, node.value if value is None else value, kind))
 
-    def _visit(self, node, parent_row):
+    def _visit(self, node, parent_row, uci=None):
+        """A position's state this round ("solved", "waiting", "conflict" or "open"), scheduling the
+        requests it needs. Each position is visited once a round, however many lines reach it."""
         k = pos_key(node.fen)
+        if k in self.seen:
+            return self.seen[k]
+        self.seen[k] = "open"  # (a proof has no cycles; this only guards against a bad file)
+        result = self._visit_once(node, parent_row, uci, k)
+        self.seen[k] = result
+        return result
+
+    def _visit_once(self, node, parent_row, uci, k):
         if k in self.solved:
             return "solved"
         if k in self.state["conflict"]:
@@ -2182,13 +2247,12 @@ class ShareJob(threading.Thread):
         req = self.state["requested"].get(k)
         limit = self.reach if self.mode == "bottom" else 10 ** 6
         if node.value <= limit and k not in self.split and req is None \
-                and self._searched(row, parent_row, node) >= self.NODES_PER_REQUEST:
+                and self._searched(row, parent_row, uci) >= self.NODES_PER_REQUEST:
             # AtomicDB has already searched this position at least as hard as a request would (someone
             # asked for it before, maybe long ago) and it's still open: asking again would only repeat
             # that search, so go straight to the proof's moves below it.
             self.split.add(k)
-            if k not in self.state["light_ok"]:
-                self.state["light_ok"].append(k)
+            self._light_ok(k)
             self.known_deep += 1
         if node.value <= limit and k not in self.split:
             if req is None:
@@ -2201,8 +2265,7 @@ class ShareJob(threading.Thread):
             if time.time() - req.get("done_t", time.time()) < self.grace:
                 return "open"  # just analysed: give AtomicDB a moment to back the result up
             self.split.add(k)  # analysed and still open: never ask again, try its moves instead
-            if k not in self.state["light_ok"]:
-                self.state["light_ok"].append(k)  # it has been analysed: short defences may follow
+            self._light_ok(k)  # it has been analysed: short defences may follow
             self.splits_now += 1
         # look below: the row's move list says which of the proof's moves are already solved
         moves = {m.get("uci"): m for m in (row or {}).get("moves") or []}
@@ -2211,9 +2274,9 @@ class ShareJob(threading.Thread):
             # leaves out (they lose at once) have to be solved too before it can close the position,
             # so near the end of the proof queue them now rather than after everything below is solved.
             self._queue_missing(node, row, moves)
-        results = []
-        for c in node.children:
-            m = moves.get(c.move.uci())
+        results, kids = [], self._kids(node)
+        for cu, c in kids:
+            m = moves.get(cu)
             if m and m.get("status") == self.win:
                 ck = pos_key(c.fen)
                 if ck not in self.solved:
@@ -2221,15 +2284,15 @@ class ShareJob(threading.Thread):
                     self.dirty_next.add(k)
                 results.append("solved")
             else:
-                results.append(self._visit(c, row))
-        heavy = [r for c, r in zip(node.children, results) if c.value > self.LIGHT]
-        light_open = any(r != "solved" for c, r in zip(node.children, results) if c.value <= self.LIGHT)
-        if light_open and heavy and all(r == "solved" for r in heavy) and k not in self.state["light_ok"]:
+                results.append(self._visit(c, row, cu))
+        heavy = [r for (_, c), r in zip(kids, results) if c.value > self.LIGHT]
+        light_open = any(r != "solved" for (_, c), r in zip(kids, results) if c.value <= self.LIGHT)
+        if light_open and heavy and all(r == "solved" for r in heavy) and k not in self.light_ok:
             # the long defences are solved: ask AtomicDB about this position itself, which covers the short ones
             if req is None:
                 self._schedule(node, "parent")
             elif req.get("done_t") and time.time() - req["done_t"] > self.grace:
-                self.state["light_ok"].append(k)  # it didn't: queue the short ones that are still open
+                self._light_ok(k)  # it didn't: queue the short ones that are still open
                 self.dirty_next.add(k)
         if results and all(r == "solved" for r in results):
             self.dirty_next.add(k)
@@ -2270,6 +2333,7 @@ class ShareJob(threading.Thread):
             self.mode, self.offline = "bottom", True
             self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
             self.deferred_parents, self.to_send_keys = set(), set()
+            self.seen = {}
             self._visit(self.tree.root, None)
             bottom_now = len(self.to_send)
             self.mode, self.offline = saved, was_offline
@@ -2285,7 +2349,7 @@ class ShareJob(threading.Thread):
                 "seconds_per_request": secs, "upper": upper}
 
     @staticmethod
-    def _searched(row, parent_row, node):
+    def _searched(row, parent_row, uci):
         """How many nodes AtomicDB has already spent searching this position, by anyone."""
         n = 0
         a = (row or {}).get("analysis") or {}
@@ -2293,10 +2357,9 @@ class ShareJob(threading.Thread):
             n = max(n, v or 0)
         if (row or {}).get("visits"):
             n = max(n, row.get("nodes") or 0)
-        if parent_row and node.move is not None:
-            u = node.move.uci()
+        if parent_row and uci:
             for m in parent_row.get("moves") or []:
-                if m.get("uci") == u:
+                if m.get("uci") == uci:
                     n = max(n, m.get("searched_nodes") or 0)
                     break
         return n
@@ -2306,7 +2369,12 @@ class ShareJob(threading.Thread):
         p = node.parent
         if p is None or node.value > self.LIGHT or node.turn_before == self.att:
             return False
-        return pos_key(p.fen) not in self.state["light_ok"]
+        return pos_key(p.fen) not in self.light_ok
+
+    def _light_ok(self, k):
+        if k not in self.light_ok:
+            self.light_ok.add(k)
+            self.state["light_ok"].append(k)
 
     def _queue_missing(self, node, row, moves):
         """Last resort for a position whose proof moves are all solved: the defences the proof
@@ -2314,9 +2382,9 @@ class ShareJob(threading.Thread):
         b = chess.variant.AtomicBoard(node.fen)
         if b.turn == self.att:
             return
-        proof_moves = {c.move for c in node.children}
+        proof_moves = {u for u, _ in self._kids(node)}
         for mv in b.legal_moves:
-            if mv in proof_moves:
+            if mv.uci() in proof_moves:
                 continue
             m = moves.get(mv.uci())
             if m and m.get("status") == self.win:
