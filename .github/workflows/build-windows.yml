@@ -1,0 +1,23 @@
+# Builds provari for Windows, with its network and model built in as the
+# releases carry them, for Provari Solver (the desktop GUI) to run.
+name: build-windows
+on:
+  push:
+    branches: [atomicdb-build]
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update --no-self-update stable
+      - run: sh data/fetch.sh
+      - run: cargo build --release --locked --features bundled
+      - run: target/release/provari.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: provari-windows
+          path: target/release/provari.exe
