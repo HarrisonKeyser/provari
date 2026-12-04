@@ -82,7 +82,9 @@ reaching one the attacker wins ends there, counting its moves (none where
 the file gives none), and one the defender wins is refuted. A win the moves
 left under `--most` cannot hold is searched as usual. A proof that ends
 lines at them lists those positions in its header, and holds only if they
-are won: `provari check` checks it only with `--outside`.
+are won: `provari check` checks it only with `--outside`. While the search runs, a
+line `outside` followed by a verdict, as the file has one, on standard input
+adds that verdict: the search takes it wherever it next meets the position.
 
 **Partial proofs.** With `--partial` and `--proofs PATH`, a search that ends
 without a win, at its budget or told to stop, writes what it has as a

@@ -64,6 +64,12 @@ impl Tablebase {
         self
     }
 
+    /// The outside verdicts the tables carry, shared, to add to while a
+    /// search runs.
+    pub fn outside_shared(&self) -> Option<Arc<Outside>> {
+        self.outside.clone()
+    }
+
     /// The outside verdicts the tables carry, if any.
     #[inline(always)]
     pub fn outside(&self) -> Option<&Outside> {

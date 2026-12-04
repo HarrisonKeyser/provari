@@ -141,19 +141,26 @@ static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// proven is left open.
 const PARTIAL_MOST: usize = 400_000;
 
-/// Watches standard input for a line `stop`, which stops the search
-/// (`STOP`). A program that runs provari can so stop it and still have its
-/// partial proof; input that ends stops nothing.
-fn watch_for_stop() {
-    let _ = std::thread::Builder::new().spawn(|| {
+/// Watches standard input while a search runs: a line `stop` stops it
+/// (`STOP`), with `--partial`, so that a program that runs provari can stop
+/// it and still have its partial proof; a line `outside` and a verdict, as
+/// `--outside`'s file has one, adds that verdict, with `--outside`, which the
+/// search takes wherever it next meets the position. Input that ends stops
+/// nothing.
+fn watch_input(stop: bool, outside: Option<std::sync::Arc<provari::outside::Outside>>) {
+    let _ = std::thread::Builder::new().spawn(move || {
         for line in std::io::stdin().lock().lines() {
-            match line {
-                Ok(line) if line.trim() == "stop" => {
-                    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return;
+            let Ok(line) = line else {
+                return;
+            };
+            let line = line.trim();
+            if stop && line == "stop" {
+                STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if let (Some(outside), Some(verdict)) = (&outside, line.strip_prefix("outside "))
+            {
+                if let Err(error) = outside.add_line(verdict) {
+                    eprintln!("outside verdict refused: {error}");
                 }
-                Ok(_) => {}
-                Err(_) => return,
             }
         }
     });
@@ -1388,8 +1395,12 @@ fn prove(args: &[String]) -> Result<bool, String> {
     }
     let inputs = Inputs::open(&options, true)?;
     let proof = options.proofs.clone();
-    if options.partial {
-        watch_for_stop();
+    let outside = inputs
+        .tablebase
+        .as_ref()
+        .and_then(Tablebase::outside_shared);
+    if options.partial || outside.is_some() {
+        watch_input(options.partial, outside);
     }
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()

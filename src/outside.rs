@@ -10,9 +10,17 @@
 //! any counter. A search looks a verdict up for nearly every child it scores,
 //! so the set keeps a small filter of its hashes in front of the map: most
 //! lookups end at one bit.
+//!
+//! Verdicts may arrive while a search runs (`provari prove` reads them on
+//! standard input), so the set takes them through a shared reference: the
+//! filter's words are atomic, and the map sits behind a lock that a lookup
+//! takes only once the filter has its bit, and then only to read. A search
+//! sees a new verdict wherever it next scores that position.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{PoisonError, RwLock};
 
 use shakmaty::{Color, EnPassantMode, fen::Fen, variant::Atomic};
 
@@ -50,20 +58,21 @@ pub struct Verdict {
     pub moves: u32,
 }
 
-/// Positions with their outside verdicts, by hash, and their FENs, which a
-/// proof's header lists.
+/// Positions with their outside verdicts, by hash.
 pub struct Outside {
-    filter: Vec<u64>,
-    verdicts: Map<Verdict>,
-    fens: Map<String>,
+    filter: Vec<AtomicU64>,
+    verdicts: RwLock<Map<Verdict>>,
+    count: AtomicUsize,
 }
 
 impl Outside {
     pub fn new() -> Outside {
         Outside {
-            filter: vec![0; 1 << (FILTER_BITS - 6)],
-            verdicts: Map::default(),
-            fens: Map::default(),
+            filter: (0..1 << (FILTER_BITS - 6))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            verdicts: RwLock::new(Map::default()),
+            count: AtomicUsize::new(0),
         }
     }
 
@@ -72,35 +81,44 @@ impl Outside {
     /// its win takes, separated by tabs or `;`. Empty lines and lines
     /// starting with `#` are skipped.
     pub fn read(text: &str) -> Result<Outside, String> {
-        let mut outside = Outside::new();
+        let outside = Outside::new();
         for (number, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let fields: Vec<&str> = line.split(['\t', ';']).map(str::trim).collect();
-            let bad = |what: &str| format!("outside verdicts, line {}: {what}", number + 1);
-            if fields.len() < 2 || fields.len() > 3 {
-                return Err(bad("a FEN, the winner and its moves, if known"));
-            }
-            let winner = match fields[1] {
-                "white" | "w" | "White" => Color::White,
-                "black" | "b" | "Black" => Color::Black,
-                other => return Err(bad(&format!("the winner is white or black, not {other}"))),
-            };
-            let moves = match fields.get(2) {
-                None | Some(&"") => 0,
-                Some(moves) => moves.parse().map_err(|_| bad("bad moves"))?,
-            };
-            let pos = crate::position(fields[0]).map_err(|e| bad(&e))?;
-            outside.add(&pos, Verdict { winner, moves });
+            outside
+                .add_line(line)
+                .map_err(|what| format!("outside verdicts, line {}: {what}", number + 1))?;
         }
         Ok(outside)
     }
 
+    /// Adds the verdict of a line as `read` reads one, if it holds one.
+    pub fn add_line(&self, line: &str) -> Result<(), String> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        let fields: Vec<&str> = line.split(['\t', ';']).map(str::trim).collect();
+        if fields.len() < 2 || fields.len() > 3 {
+            return Err("a FEN, the winner and its moves, if known".into());
+        }
+        let winner = match fields[1] {
+            "white" | "w" | "White" => Color::White,
+            "black" | "b" | "Black" => Color::Black,
+            other => return Err(format!("the winner is white or black, not {other}")),
+        };
+        let moves = match fields.get(2) {
+            None | Some(&"") => 0,
+            Some(moves) => moves
+                .parse()
+                .map_err(|_| format!("the moves are a count of moves, not {moves}"))?,
+        };
+        let pos = crate::position(fields[0])?;
+        self.add(&pos, Verdict { winner, moves });
+        Ok(())
+    }
+
     /// The verdicts a proof's header lists: wins for `attacker`.
     pub fn listed(entries: &[(String, u32)], attacker: Color) -> Result<Outside, String> {
-        let mut outside = Outside::new();
+        let outside = Outside::new();
         for (fen, moves) in entries {
             let pos = crate::position(fen).map_err(|e| format!("an outside verdict: {e}"))?;
             outside.add(
@@ -114,32 +132,48 @@ impl Outside {
         Ok(outside)
     }
 
-    pub fn add(&mut self, pos: &Atomic, verdict: Verdict) {
+    /// Adds a verdict, also while searches read the set: the map first,
+    /// then the filter's bit, so that a lookup that sees the bit finds it.
+    pub fn add(&self, pos: &Atomic, verdict: Verdict) {
         let hash = crate::search::hash(pos);
+        let added = self
+            .verdicts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash, verdict)
+            .is_none();
+        if added {
+            self.count.fetch_add(1, Relaxed);
+        }
         let word = (hash >> 6) as usize & (self.filter.len() - 1);
-        self.filter[word] |= 1 << (hash & 63);
-        self.verdicts.insert(hash, verdict);
-        self.fens.insert(
-            hash,
-            Fen::from_position(pos, EnPassantMode::Legal).to_string(),
-        );
+        self.filter[word].fetch_or(1 << (hash & 63), Relaxed);
     }
 
     pub fn len(&self) -> usize {
-        self.verdicts.len()
+        self.count.load(Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.verdicts.is_empty()
+        self.len() == 0
     }
 
     /// The verdict on a position, by its hash.
     #[inline(always)]
     pub fn get(&self, hash: u64) -> Option<Verdict> {
-        if self.filter[(hash >> 6) as usize & (self.filter.len() - 1)] & (1 << (hash & 63)) == 0 {
+        let word = (hash >> 6) as usize & (self.filter.len() - 1);
+        if self.filter[word].load(Relaxed) & (1 << (hash & 63)) == 0 {
             return None;
         }
-        self.verdicts.get(&hash).copied()
+        self.found(hash)
+    }
+
+    #[inline(never)]
+    fn found(&self, hash: u64) -> Option<Verdict> {
+        self.verdicts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hash)
+            .copied()
     }
 
     /// The verdict's win for `attacker` on a position: its moves.
@@ -148,12 +182,6 @@ impl Outside {
         self.get(hash)
             .filter(|verdict| verdict.winner == attacker)
             .map(|verdict| verdict.moves)
-    }
-
-    /// The FEN of a position with a verdict, without its counters' meaning:
-    /// a verdict holds at any counter.
-    pub fn fen(&self, hash: u64) -> Option<&str> {
-        self.fens.get(&hash).map(String::as_str)
     }
 }
 
