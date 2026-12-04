@@ -1618,7 +1618,8 @@ class ShareJob(threading.Thread):
         if sent:
             more = len(self.to_send) - sent
             self.log(f"Queued {sent} position{'s' if sent != 1 else ''}"
-                     + (f" ({more} more once there's room)." if more else "."))
+                     + (f" ({more} more wait their turn: at most {self.max_waiting} of this share's requests "
+                        "wait in AtomicDB's queue at once - 'Most waiting at once' under Options)." if more else "."))
 
     def _query(self, node):
         """AtomicDB's row for a position: asked again only when something below it changed, when a
@@ -2632,8 +2633,10 @@ class App:
                 ("Bottom-up starts at mate in", self.v_adb_reach, 2, 30,
                  "AtomicDB's workers usually find wins up to about mate in 10-20 on their own.\n"
                  "Higher sends fewer, harder requests; lower sends more, easier ones."),
-                ("Most waiting at once", self.v_adb_max, 1, 5000,
-                 "How many of this share's requests may wait in AtomicDB's queue at the same time."),
+                ("Most waiting at once", self.v_adb_max, 1, 10000,
+                 "How many of this share's requests may wait in AtomicDB's queue at the same time.\n"
+                 "AtomicDB's queue is shared by everyone, so a modest number leaves room for others;\n"
+                 "your account allows up to 10,000 in all. A running share uses the number it started with."),
                 ("Check every (s)", self.v_adb_poll, 15, 3600,
                  "How often to look at your queue and at positions whose requests finished."))):
             lab = ttk.Label(st, text=label)
