@@ -1671,6 +1671,7 @@ class LiveLookups:
         self.want, self.queued = [], set()
         self.lock, self.wake, self.done = threading.Lock(), threading.Event(), threading.Event()
         self.out = queue.Queue()                           # verdict lines for provari
+        self.info = {}                                     # key -> what AtomicDB said of it
         self.lookups = self.added = 0
         for _ in range(workers):
             threading.Thread(target=self._work, daemon=True).start()
@@ -1689,6 +1690,16 @@ class LiveLookups:
                 del self.want[:-300]
         if self.want:
             self.wake.set()
+
+    def recheck(self, fen):
+        """Look a position up again (AtomicDB has just analysed it), ahead of the rest."""
+        k = pos_key(fen)
+        with self.lock:
+            self.looked.discard(k)
+            if k not in self.queued:
+                self.queued.add(k)
+                self.want.append(fen)
+        self.wake.set()
 
     def stop(self):
         self.done.set()
@@ -1712,6 +1723,10 @@ class LiveLookups:
             except AtomicDBError:
                 continue
             self.lookups += 1
+            a = (row or {}).get("analysis") or {}
+            self.info[k] = {"in_tree": row is not None, "status": (row or {}).get("status"),
+                            "analysed": bool(row) and (bool(row.get("visits")) or max(
+                                a.get("budget_nodes") or 0, a.get("nodes") or 0) >= ShareJob.NODES_PER_REQUEST)}
             verdicts, _ = adb_findings(f, row, self.root_key)
             new = []
             with self.lock:
@@ -1722,6 +1737,92 @@ class LiveLookups:
                 self.added += len(new)
             for line in new:
                 self.out.put(line)
+
+
+class AtomicDBPartner:
+    """'Work with AtomicDB': while provari searches, asks AtomicDB's workers to analyse the
+    positions provari is stuck on - those that stay on its hardest line for DWELL seconds - and
+    looks each up again once analysed, so that whatever AtomicDB solves reaches provari at once
+    (through LiveLookups). A position AtomicDB analysed without solving is not asked for again:
+    the search moves on below it, and the positions it gets stuck on there are asked for in turn.
+    At most `max_waiting` requests wait in AtomicDB's queue at once."""
+
+    DWELL = 30
+    POLL = 30
+
+    def __init__(self, client, live, root_fen, max_waiting=100):
+        self.client, self.live, self.root_key = client, live, pos_key(root_fen)
+        self.max_waiting = max_waiting
+        self.since = {}                # key -> (when it came onto the line, fen)
+        self.requested = {}            # key -> {"fen", "t", "done"}
+        self.todo, self.pending = [], set()
+        self.lock, self.done = threading.Lock(), threading.Event()
+        self.sent = self.errors = 0
+        self.problem = ""
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def line(self, fens):
+        """provari's hardest line, as it reports it every second or so."""
+        now = time.time()
+        keys = {pos_key(f): f for f in fens}
+        with self.lock:
+            for k in list(self.since):
+                if k not in keys:
+                    del self.since[k]
+            for k, f in keys.items():
+                self.since.setdefault(k, (now, f))
+            for k, (t, f) in self.since.items():
+                if now - t < self.DWELL or k == self.root_key or k in self.requested or k in self.pending:
+                    continue
+                info = self.live.info.get(k)
+                if info is None or info["analysed"] or info["status"] in ADB_WIN:
+                    continue  # not looked up yet, or AtomicDB has already searched or solved it
+                self.requested[k] = {"fen": f, "t": None, "done": False}
+                self.todo.append(f)
+
+    def solved(self):
+        return sum(1 for k in self.requested if (self.live.info.get(k) or {}).get("status") in ADB_WIN)
+
+    def waiting(self):
+        return sum(1 for r in self.requested.values() if r["t"] and not r["done"])
+
+    def stop(self):
+        self.done.set()
+
+    def _work(self):
+        next_poll = time.time() + self.POLL
+        while not self.done.wait(1.0):
+            with self.lock:
+                room = self.max_waiting - self.waiting()
+                batch = self.todo[-room:] if room > 0 else []   # the newest first
+                if batch:
+                    del self.todo[-len(batch):]
+            for f in reversed(batch):
+                k = pos_key(f)
+                try:
+                    self.client.request(f)
+                    self.sent += 1
+                    self.requested[k]["t"] = time.time()
+                except AtomicDBAuthError:
+                    self.problem = "AtomicDB refused the sign-in: sign in again on the AtomicDB tab."
+                    self.done.set()
+                    return
+                except AtomicDBError as e:
+                    self.errors += 1
+                    self.problem = str(e)
+                    self.requested.pop(k, None)
+            if time.time() < next_poll:
+                continue
+            next_poll = time.time() + self.POLL
+            try:
+                self.pending = set(self.client.my_queue())
+            except AtomicDBError as e:
+                self.problem = str(e)
+                continue
+            for k, r in list(self.requested.items()):
+                if r["t"] and not r["done"] and k not in self.pending and time.time() - r["t"] > 30:
+                    r["done"] = True
+                    self.live.recheck(r["fen"])   # what AtomicDB found reaches provari from there
 
 
 class ShareJob(threading.Thread):
@@ -2268,6 +2369,9 @@ class App:
         # searching with AtomicDB: off unless turned on; partial proofs on
         self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
+        self.v_adb_partner = tk.BooleanVar(value=bool(s.get("adb_partner", False)))
+        self.v_adb_partner_max = tk.StringVar(value=str(s.get("adb_partner_max", 1000)))
+        self.partner = None
         # lookups before a search starts (more follow during it); 2000 was the old default
         lk = str(s.get("adb_lookups", 300))
         self.v_adb_lookups = tk.StringVar(value="300" if lk == "2000" else lk)
@@ -2300,7 +2404,7 @@ class App:
         self._apply_unlimited_state()
         self._toggle_settings(self.v_settings_open.get() and not self.compact)
         for v in (self.v_seconds, self.v_threads, self.v_memory, self.v_use_tb, self.v_shorten, self.v_unlimited,
-                  self.v_adb_ceiling, self.v_adb_solve):
+                  self.v_adb_ceiling, self.v_adb_solve, self.v_adb_partner):
             v.trace_add("write", lambda *a: self._update_summary())
         self.v_seconds.trace_add("write", lambda *a: self.update_recommendation())
         root.update_idletasks()
@@ -2681,7 +2785,17 @@ class App:
         solve = ttk.Checkbutton(opts, text="Solve for AtomicDB", variable=self.v_adb_solve,
                                 style="Switch.TCheckbutton")
         self.sw_adb_solve = solve
-        solve.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        partner = ttk.Checkbutton(opts, text="Work with AtomicDB", variable=self.v_adb_partner,
+                                  style="Switch.TCheckbutton")
+        partner.grid(row=1, column=3, sticky="w", pady=(8, 0))
+        Tooltip(partner, "For positions a bit too hard for provari alone: provari searches with AtomicDB as a "
+                         "partner.\nEverything 'Solve for AtomicDB' does, and besides, when provari stays stuck "
+                         f"on a position for\n{AtomicDBPartner.DWELL} seconds, AtomicDB's workers are asked to "
+                         "analyse it; whatever they solve reaches\nprovari at once. When provari finds the win, it "
+                         "is shared with AtomicDB (top-down), so that\nAtomicDB re-solves the position itself.\n\n"
+                         "Best with no time limit. Needs your AtomicDB account (AtomicDB tab) and the provari\n"
+                         "that comes with this app. At most 1,000 requests wait at a time (AtomicDB tab, Options).")
+        solve.grid(row=1, column=2, sticky="w", pady=(8, 0), padx=(0, 16))
         Tooltip(solve, lambda: "provari takes the positions AtomicDB already declares won as true, and stops "
                                "searching\nwherever a line reaches one, so lines AtomicDB has solved cost nothing.\n"
                                f"It looks up {self.v_adb_lookups.get()} positions near this one first (set on the "
@@ -3011,6 +3125,16 @@ class App:
             Tooltip(sp, tip)
             if i == 0:
                 self.sp_adb_reach = sp
+        wk = ttk.Frame(opts)
+        wk.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        tip = ("With 'Work with AtomicDB' on (Prove settings): the most of its requests that may wait in\n"
+               "AtomicDB's queue at once. Your account allows up to 10,000 in all.")
+        lab = ttk.Label(wk, text="Work with AtomicDB: most waiting at once")
+        lab.pack(side="left", padx=(0, 4))
+        sp = ttk.Spinbox(wk, textvariable=self.v_adb_partner_max, from_=1, to=10000, width=6)
+        sp.pack(side="left")
+        Tooltip(lab, tip)
+        Tooltip(sp, tip)
         box, self.share_log = self._text_box(tab_a, 3)
         box.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
 
@@ -3052,7 +3176,9 @@ class App:
             parts.append("tablebases")
         if self.v_adb_ceiling.get():
             parts.append("AtomicDB ceiling")
-        if self.v_adb_solve.get():
+        if self.v_adb_partner.get():
+            parts.append("working with AtomicDB")
+        elif self.v_adb_solve.get():
             parts.append("solving for AtomicDB")
         self.v_summary.set("  ·  ".join(parts))
 
@@ -3974,7 +4100,19 @@ class App:
         self.write_log(f"Proving  {fen}", "head")
         feats = provari_features(exe)
         self.job["partial"] = self.v_partial.get() and "--partial" in feats
-        if self.v_adb_ceiling.get() or self.v_adb_solve.get():
+        self.job["partner"] = self.v_adb_partner.get() and "--outside" in feats
+        if self.v_adb_partner.get() and "--outside" not in feats:
+            self.write_log("Work with AtomicDB needs the provari that comes with Provari Solver; this one "
+                           "can't take AtomicDB's verdicts - searching without it.", "err")
+        if self.job["partner"] and not (self.adb_user and self.adb_pass):
+            self.write_log("Work with AtomicDB sends requests from your AtomicDB account: sign in on the "
+                           "AtomicDB tab first.", "err")
+            self.set_banner("Sign in to AtomicDB first: Work with AtomicDB sends requests from your account.",
+                            "warn")
+            self.chain = None
+            self.adb_sign_in_dialog()
+            return
+        if self.v_adb_ceiling.get() or self.v_adb_solve.get() or self.job["partner"]:
             return self._atomicdb_first(most, feats)
         self._start_prove(most)
 
@@ -3993,7 +4131,7 @@ class App:
     def _atomicdb_first(self, most, feats):
         """Ask AtomicDB first (in the background): the ceiling, and the positions it declares won."""
         j = self.job
-        solve = self.v_adb_solve.get()
+        solve = self.v_adb_solve.get() or j.get("partner")
         if solve and "--outside" not in feats:
             self.write_log("Solve for AtomicDB needs the provari that comes with Provari Solver (it knows "
                            "--outside); this one doesn't - searching without it.", "err")
@@ -4066,6 +4204,22 @@ class App:
                            "working on.", "good")
         self._start_prove(most)
 
+    def _partner_share(self, proof):
+        """Work with AtomicDB, the end: share the win so that AtomicDB re-solves the position itself."""
+        if self.job.get("shared"):
+            return
+        self.job["shared"] = True
+        rec = self._rec(proof)
+        try:
+            reach = int(self.v_adb_reach.get())
+        except ValueError:
+            reach = 12
+        rec["confirmed"] = (self.v_adb_mode.get(), reach)
+        self.write_log("Sharing the win with AtomicDB, so that its workers re-solve the position "
+                       "(AtomicDB tab).", "good")
+        self._share_select(proof)
+        self.share_start(preview=False, proof=proof)
+
     def _live_send(self):
         """Hand provari the verdicts the lookups during the search have found."""
         lines = []
@@ -4081,6 +4235,18 @@ class App:
                 proc.stdin.flush()
             except (OSError, ValueError):
                 pass
+        pt = self.partner
+        if pt is not None:
+            t0, sent0, solved0 = self._partner_noted
+            solved = pt.solved()
+            if (pt.sent != sent0 or solved != solved0) and time.time() - t0 > 60:
+                self.write_log(f"Working with AtomicDB: {pt.sent:,} positions sent to its workers "
+                               f"({pt.waiting():,} waiting), {solved:,} solved by them; "
+                               f"{self.live.added:,} AtomicDB wins handed to provari so far.", "good")
+                self._partner_noted = (time.time(), pt.sent, solved)
+            if pt.problem:
+                self.write_log(f"AtomicDB: {pt.problem}", "err")
+                pt.problem = ""
         t, n = self._live_noted
         if self.live.added > n and time.time() - t > 30:
             self.write_log(f"AtomicDB, during the search: {self.live.lookups:,} positions looked up along "
@@ -4132,6 +4298,13 @@ class App:
                 self.live.stop()
             self.live = LiveLookups(self._adb_client(), j["fen"], j["looked"], j["found"])
             self._live_noted = (time.time(), 0)
+            if j.get("partner"):
+                try:
+                    most_waiting = max(1, int(self.v_adb_partner_max.get()))
+                except ValueError:
+                    most_waiting = 1000
+                self.partner = AtomicDBPartner(self._adb_client(), self.live, j["fen"], most_waiting)
+                self._partner_noted = (time.time(), 0, 0)
         return started
 
     def stop(self):
@@ -4341,7 +4514,10 @@ class App:
                     if self.current_run == "prove":
                         self.last_status = msg[2]
                         if self.live is not None and self.job:
-                            self.live.offer(line_positions(self.job["fen"], msg[2]))
+                            fens = line_positions(self.job["fen"], msg[2])
+                            self.live.offer(fens)
+                            if self.partner is not None:
+                                self.partner.line(fens)
                 elif kind == "line":
                     _, stream, text = msg
                     (self.out_lines if stream == "out" else self.err_lines).append(text)
@@ -4394,6 +4570,12 @@ class App:
 
     def _finished(self, tag, rc):
         stopped = self.runner.stopped
+        if tag == "prove" and self.partner is not None:
+            pt, self.partner = self.partner, None
+            pt.stop()
+            self.write_log(f"Worked with AtomicDB: {pt.sent:,} positions sent to its workers, "
+                           f"{pt.solved():,} solved by them. AtomicDB keeps them: a new search picks up "
+                           "from there.", "good")
         if tag == "prove" and self.live is not None:
             live, self.live = self.live, None
             live.stop()
@@ -4482,6 +4664,8 @@ class App:
                     "share it with AtomicDB so its workers can close this position.")
             self.set_banner(f"\u2714  {head}", "win", detail)
             result = head
+            if proof and self.job and self.job.get("partner"):
+                self.root.after(500, lambda p=proof: self._partner_share(p))
             if proof:
                 self.set_proof(proof)
                 self.write_log(f"Proof saved: {proof}   (Proof tab: verify / explore / PGN)", "good")
@@ -4632,6 +4816,7 @@ class App:
              "adb_reach": self.v_adb_reach.get(), "adb_max": self.v_adb_max.get(), "adb_poll": self.v_adb_poll.get(),
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
+             "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
              "partial": self.v_partial.get(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
              "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
