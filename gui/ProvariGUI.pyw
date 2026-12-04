@@ -1229,14 +1229,16 @@ class AtomicDBAuthError(AtomicDBError):
 class AtomicDBClient:
     """The documented AtomicDB API (see its Site Guide): query, request, my-queue, queue-cancel.
     Calls are spaced out (at most `rate` a second; the server allows 20) and retried on network
-    errors, 5xx and 429 with a growing pause."""
+    errors, 5xx and 429 with a growing pause.  The spacing is shared by every client in the app,
+    so several shares running at once still stay under the limit together."""
+
+    _lock = threading.Lock()
+    _last = [0.0]
 
     def __init__(self, base=ATOMICDB_URL, username="", password="", rate=18.0):
         self.base = base.rstrip("/")
         self.username, self.password = username, password
         self.gap = 1.0 / max(0.5, rate)
-        self._lock = threading.Lock()
-        self._last = 0.0
         self.calls = 0
 
     def _creds(self):
@@ -1253,10 +1255,10 @@ class AtomicDBClient:
         delay = 5.0
         for attempt in range(5):
             with self._lock:  # keep calls spaced out
-                wait = self._last + self.gap - time.time()
+                wait = self._last[0] + self.gap - time.time()
                 if wait > 0:
                     time.sleep(wait)
-                self._last = time.time()
+                self._last[0] = time.time()
             self.calls += 1
             try:
                 req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
@@ -1428,6 +1430,7 @@ class ShareJob(threading.Thread):
     LIGHT = 4
 
     NODES_PER_REQUEST = 128_000_000   # AtomicDB's first rung
+    PREVIEW_LOOKUPS = 600             # about half a minute of lookups at most for a preview
     NPS = 3_700_000                    # a worker's speed, as AtomicDB's own analyses report it
 
     def __init__(self, out_q, client, proof_path, pgn_path, reach=12, max_waiting=100, poll=60,
@@ -1460,6 +1463,8 @@ class ShareJob(threading.Thread):
         self.solved, self.split = set(s["solved"]), set(s["split"])
         self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
         self.offline = False     # previews: no lookups beyond the starting position
+        self.capped = False      # a preview stopped looking things up at PREVIEW_LOOKUPS
+        self.lookups = 0
         self.dirty = set()       # keys to ask about again next round (something below them changed)
         return s
 
@@ -1471,6 +1476,7 @@ class ShareJob(threading.Thread):
         save_json(self.state_path, s)
 
     def emit(self, **kw):
+        kw["proof"] = self.proof_path
         self.q.put(("share", kw))
 
     def log(self, text):
@@ -1490,12 +1496,14 @@ class ShareJob(threading.Thread):
             self.emit(phase="planning")
             self._plan()
             if self.dry_run:
-                # a preview looks up only the starting position: going through every position of a big
-                # proof one lookup at a time would take minutes or hours, and the share itself does that
-                # only where it has to. The bottom-up figures are worked out from the proof instead.
+                # A preview doesn't go through every position of a big proof one lookup at a time (that
+                # could take hours). Top-down looks up what its first round would - the starting position,
+                # and below it only positions AtomicDB has already searched - up to PREVIEW_LOOKUPS; the
+                # bottom-up figures are worked out from the proof itself.
                 self.emit(phase="checking")
                 self.rows[pos_key(self.tree.root.fen)] = (self.client.query(self.tree.root.fen), self.state["rounds"] + 1)
-                self.offline = True
+                if self.mode == "bottom":
+                    self.offline = True
             while not self.stop_event.is_set():
                 self._round()
                 self.save()
@@ -1558,7 +1566,8 @@ class ShareJob(threading.Thread):
         t0, d0 = self.samples[0]
         if now - t0 >= 600 and done > d0:  # the pace over the last few hours, once there is some
             eta = (self.total - done) / ((done - d0) / (now - t0))
-        return {"done": done, "total": self.total, "waiting": len(self.pending), "sent": self.state["sent"],
+        return {"done": done, "total": self.total, "sent": self.state["sent"],
+                "waiting": sum(1 for k in self.pending if k in req),
                 "eta": eta, "mode": self.mode,
                 "deferred": self.deferred, "conflicts": len(self.state["conflict"]),
                 "root": self.root_status, "queries": self.client.calls,
@@ -1575,7 +1584,12 @@ class ShareJob(threading.Thread):
                 self.dirty.add(k)
         self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
         self.deferred_parents, self.absent, self.to_send_keys = set(), set(), set()
+        self.known_deep = 0
         self.root_status = self._visit(self.tree.root, None)
+        if self.known_deep and not self.dry_run:
+            self.log(f"Skipped {self.known_deep} position{'s' if self.known_deep != 1 else ''} AtomicDB has already "
+                     f"searched at {self.NODES_PER_REQUEST // 1_000_000}M or more without solving; "
+                     "going straight to the moves below.")
         self.dirty = self.dirty_next
         if self.splits_now:
             self.log(f"AtomicDB couldn't solve {self.splits_now} position{'s' if self.splits_now != 1 else ''} "
@@ -1585,7 +1599,9 @@ class ShareJob(threading.Thread):
             self.state["finished"] = True
             self.log("AtomicDB has re-solved the starting position. The share is complete.")
             return
-        room = self.max_waiting - len(self.pending)
+        mine = sum(1 for k in self.pending if k in self.state["requested"])
+        cap = getattr(self.client, "queue_cap", 10000) or 10000
+        room = min(self.max_waiting - mine, cap - len(self.pending))  # this share's own, and the account's cap
         self.to_send.sort(key=lambda x: x[2])  # shortest wins first: they unblock their branches soonest
         if self.dry_run:
             self.emit(preview=self._estimate())
@@ -1609,6 +1625,9 @@ class ShareJob(threading.Thread):
         request for it finished, or every 30 rounds (others may have solved it meanwhile).  Below a
         position AtomicDB doesn't have at all, nothing is looked up: it won't have those either."""
         k, rnd = pos_key(node.fen), self.state["rounds"]
+        if self.dry_run and not self.offline and self.lookups >= self.PREVIEW_LOOKUPS:
+            self.offline, self.capped = True, True
+            self.capped_at = len(self.to_send)  # what the first round would send, as far as the preview looked
         if self.offline:  # a preview: only what was already looked up, no new lookups
             return (self.rows.get(k) or (None,))[0]
         if node.parent is not None and pos_key(node.parent.fen) in self.absent and k not in self.dirty:
@@ -1616,6 +1635,7 @@ class ShareJob(threading.Thread):
             return None
         cached = self.rows.get(k)
         if cached is None or k in self.dirty or rnd - cached[1] >= 30:
+            self.lookups += 1
             cached = (self.client.query(node.fen), rnd)
             self.rows[k] = cached
         if cached[0] is None:
@@ -1652,6 +1672,15 @@ class ShareJob(threading.Thread):
             return "conflict"
         req = self.state["requested"].get(k)
         limit = self.reach if self.mode == "bottom" else 10 ** 6
+        if node.value <= limit and k not in self.split and req is None \
+                and self._searched(row, parent_row, node) >= self.NODES_PER_REQUEST:
+            # AtomicDB has already searched this position at least as hard as a request would (someone
+            # asked for it before, maybe long ago) and it's still open: asking again would only repeat
+            # that search, so go straight to the proof's moves below it.
+            self.split.add(k)
+            if k not in self.state["light_ok"]:
+                self.state["light_ok"].append(k)
+            self.known_deep += 1
         if node.value <= limit and k not in self.split:
             if req is None:
                 if self._held_back(node):
@@ -1668,10 +1697,10 @@ class ShareJob(threading.Thread):
             self.splits_now += 1
         # look below: the row's move list says which of the proof's moves are already solved
         moves = {m.get("uci"): m for m in (row or {}).get("moves") or []}
-        if k in self.split and row:
+        if k in self.split and row and node.value <= self.reach:
             # AtomicDB analysed this position and still left some defences open. The ones the proof
             # leaves out (they lose at once) have to be solved too before it can close the position,
-            # so queue them now rather than after everything else below has been solved.
+            # so near the end of the proof queue them now rather than after everything below is solved.
             self._queue_missing(node, row, moves)
         results = []
         for c in node.children:
@@ -1696,37 +1725,72 @@ class ShareJob(threading.Thread):
         if results and all(r == "solved" for r in results):
             self.dirty_next.add(k)
             # everything below is solved; AtomicDB normally backs the position up by itself
-            if req is None:
+            if k in self.split and (req is None or (req.get("done_t") and time.time() - req["done_t"] > self.grace)):
+                # analysed already (by this share or long ago by someone else): what's left are the
+                # defences the proof leaves out, not a repeat of the same search
+                before = len(self.to_send)
+                self._queue_missing(node, row, moves)
+                if len(self.to_send) == before and not any(
+                        r.get("kind") == "missing" and not r.get("done_t") for r in self.state["requested"].values()):
+                    # nothing left to queue below and AtomicDB still hasn't closed it: after a few
+                    # rounds, ask for the position once more as a last resort (that makes it look again)
+                    wait = self.state.setdefault("backing", {})
+                    wait[k] = wait.get(k, 0) + 1
+                    if wait[k] >= 4 and req is None:
+                        self._schedule(node, "backing")
+            elif req is None:
                 wait = self.state.setdefault("backing", {})
                 wait[k] = wait.get(k, 0) + 1
                 if wait[k] >= 2:
                     self._schedule(node, "backing")
-            elif req.get("done_t") and time.time() - req["done_t"] > self.grace:
-                self._queue_missing(node, row, moves)
         return "open"
 
     def _estimate(self):
         """What sharing would take, for both ways of going about it (shown before you start)."""
         secs = self.NODES_PER_REQUEST / self.NPS
         bottom_now = len(self.to_send) if self.mode == "bottom" else None
+        top_now = len(self.to_send) if self.mode == "top" else (0 if self.root_status == "solved" else 1)
+        if self.capped and self.mode == "top":
+            top_now = max(1, self.capped_at)
+        deep = self.known_deep
+        upper = self.offline
         # bottom-up: the highest positions within reach, one parent request per position whose short
         # defences are held back, and the short defences themselves only if that doesn't cover them
         if self.mode != "bottom":
-            saved = self.mode
-            self.mode = "bottom"
+            saved, was_offline = self.mode, self.offline
+            self.mode, self.offline = "bottom", True
             self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
             self.deferred_parents, self.to_send_keys = set(), set()
             self._visit(self.tree.root, None)
             bottom_now = len(self.to_send)
-            self.mode = saved
+            self.mode, self.offline = saved, was_offline
+            upper = True
         lo = bottom_now + len(self.deferred_parents)
         hi = lo + self.deferred
         return {"root": self.root_status, "levels": self.levels, "total": self.total,
                 "bottom": {"now": bottom_now, "low": lo, "high": hi,
                            "worker_hours": (lo * secs / 3600, hi * secs / 3600)},
-                "top": {"now": 0 if self.root_status == "solved" else 1, "high": self.total + self.deferred,
-                        "levels": self.levels, "worker_hours": (secs / 3600, (self.total + self.deferred) * secs / 3600)},
-                "seconds_per_request": secs, "upper": self.offline}
+                "top": {"now": top_now, "high": self.total + self.deferred, "levels": self.levels,
+                        "worker_hours": (max(1, top_now) * secs / 3600, (self.total + self.deferred) * secs / 3600),
+                        "known_deep": deep, "capped": self.capped},
+                "seconds_per_request": secs, "upper": upper}
+
+    @staticmethod
+    def _searched(row, parent_row, node):
+        """How many nodes AtomicDB has already spent searching this position, by anyone."""
+        n = 0
+        a = (row or {}).get("analysis") or {}
+        for v in (a.get("budget_nodes"), a.get("nodes")):
+            n = max(n, v or 0)
+        if (row or {}).get("visits"):
+            n = max(n, row.get("nodes") or 0)
+        if parent_row and node.move is not None:
+            u = node.move.uci()
+            for m in parent_row.get("moves") or []:
+                if m.get("uci") == u:
+                    n = max(n, m.get("searched_nodes") or 0)
+                    break
+        return n
 
     def _held_back(self, node):
         """A short defence waits until its parent has been analysed (that often settles it)."""
@@ -1875,17 +1939,24 @@ class App:
         self.v_adb_max = tk.StringVar(value=str(s.get("adb_max", 100)))
         self.v_adb_poll = tk.StringVar(value=str(s.get("adb_poll", 60)))
         self.v_adb_mode = tk.StringVar(value=s.get("adb_mode", "top"))
-        self._share_estimate, self._start_after_preview = None, False
-        self.share_q, self.share_job = queue.Queue(), None
+        self.share_q, self.shares = queue.Queue(), {}
+        self._sharepgn_wait, self._sharepgn_for = [], None
         self.share_proof = s.get("share_proof") if s.get("share_proof") and os.path.isfile(s["share_proof"]) else None
+        self.share_list = [p for p in (s.get("share_list") or []) if isinstance(p, str) and os.path.isfile(p)]
+        if self.share_proof and self.share_proof not in self.share_list:
+            self.share_list.append(self.share_proof)
         saved = cred_load()
         self.adb_user, self.adb_pass = (saved if saved and saved[0] else (None, None))
         self.adb_remembered = bool(saved and saved[0])
 
         self._build()
         self._adb_refresh_account()
-        self._share_show_saved()
+        if self.share_proof:
+            self._share_select(self.share_proof)
+        else:
+            self._share_show_saved()
         self._share_mode_changed()
+        self.root.after(1500, self._share_offer_resume)
         self.apply_theme()
         self.refresh_position()
         if s.get("proof") and os.path.isfile(s["proof"]):
@@ -2496,7 +2567,11 @@ class App:
         sh.grid(row=0, column=0, sticky="ew")
         sh.columnconfigure(1, weight=1)
         ttk.Label(sh, text="Sharing", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(sh, textvariable=self.v_share_title, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        self.cb_share = ttk.Combobox(sh, state="readonly", font=(UI_FONT, 10), width=38)
+        self.cb_share.grid(row=0, column=1, sticky="ew", padx=10)
+        self.cb_share.bind("<<ComboboxSelected>>", self._share_picked)
+        Tooltip(self.cb_share, "Every proof you've shared or previewed. Several can be shared at once:\n"
+                               "pick one here to see how it's going, pause it or withdraw its requests.")
         bt = ttk.Frame(sh)
         bt.grid(row=0, column=2, sticky="e")
         self.btn_share_preview = ttk.Button(bt, text="Preview", command=lambda: self.share_start(preview=True))
@@ -2508,7 +2583,7 @@ class App:
         self.btn_share_start.pack(side="left", padx=6)
         self.btn_share_pause = ttk.Button(bt, text="⏸  Pause", command=self.share_pause)
         self.btn_share_pause.pack(side="left")
-        self.btn_share_withdraw = ttk.Button(bt, text="Withdraw waiting", command=self.share_withdraw)
+        self.btn_share_withdraw = ttk.Button(bt, text="Withdraw", command=self.share_withdraw)
         self.btn_share_withdraw.pack(side="left", padx=6)
         Tooltip(self.btn_share_withdraw, "Cancel this share's requests that AtomicDB hasn't started yet.")
         self.v_adb_opts = tk.BooleanVar(value=False)
@@ -3424,11 +3499,7 @@ class App:
             self._pgn_loaded(rc)
             return
         elif tag == "sharepgn":
-            if rc == 0 and os.path.isfile(self._share_args[4]):
-                self._share_launch()
-            else:
-                msg = (err or out or f"provari exited with code {rc}").strip().splitlines()[-1]
-                self.v_share_phase.set("Couldn't read the proof: " + msg)
+            self._sharepgn_done(rc, out, err)
             return
         elif tag == "pgn":
             if rc == 0 and os.path.isfile(getattr(self, "pending_pgn", "")):
@@ -3970,6 +4041,7 @@ class App:
              "adb_reach": self.v_adb_reach.get(), "adb_max": self.v_adb_max.get(), "adb_poll": self.v_adb_poll.get(),
              "adb_mode": self.v_adb_mode.get(),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
+             "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
              **({"atomicdb_url": self.settings["atomicdb_url"]} if self.settings.get("atomicdb_url") else {})}
         try:
             if self.root.state() == "normal":
@@ -4095,6 +4167,15 @@ class App:
         if mode == "top":
             t = est["top"]
             w0, w1 = self._hours(t["worker_hours"][0]), self._hours(t["worker_hours"][1])
+            now = t.get("now", 1)
+            if t.get("known_deep") or now != 1:
+                skip = (f"AtomicDB has already searched {t['known_deep']:,} of the proof's positions without solving "
+                        "them, so those are skipped. " if t.get("known_deep") else "")
+                first = (f"{'at least ' if t.get('capped') else ''}{now:,} request{'s' if now != 1 else ''} now "
+                         "(the first positions below what AtomicDB has already searched)")
+                return (f"Top-down: {skip}{first}. It goes deeper only where AtomicDB can't solve a position: up to "
+                        f"about {t['high']:,} requests in all, depending on how much AtomicDB solves by itself "
+                        f"({w0} to {w1} of worker time), waiting for each answer before going deeper.")
             if t["high"] <= 1:
                 return (f"Top-down: 1 request (the starting position, {w0} of worker time). If AtomicDB can't "
                         "solve it alone, the proof's next positions follow.")
@@ -4117,40 +4198,113 @@ class App:
                 + (f" to {self._hours(b['worker_hours'][1])}" if b["high"] != b["low"] else "")
                 + " of worker time). It goes as fast as AtomicDB's queue allows.")
 
+    # ---- sharing: several proofs can be shared at once; the tab shows the one picked in its list
+    def _rec(self, proof):
+        rec = self.shares.get(proof)
+        if rec is None:
+            rec = self.shares[proof] = {"job": None, "log": [], "counts": "", "phase": "", "bar": (0, 1),
+                                        "preview": False, "estimate": None, "start_after": False,
+                                        "confirmed": None, "args": None, "mode": "top"}
+        if proof not in self.share_list:
+            self.share_list.append(proof)
+        return rec
+
+    def _share_alive(self, proof):
+        rec = self.shares.get(proof)
+        return bool(rec and rec["job"] and rec["job"].is_alive())
+
+    def _share_running(self):
+        """Proofs being shared right now (previews don't count)."""
+        return [p for p, r in self.shares.items() if r["job"] and r["job"].is_alive() and not r["preview"]]
+
+    @staticmethod
+    def _share_short_name(proof):
+        """proof-20261203-161237-in51.pvr -> 'Mate in 51 · Dec 3 16:12'."""
+        base = os.path.basename(proof)
+        m = re.match(r"proof-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d-in(\d+)\.pvr$", base)
+        if not m:
+            return base
+        y, mo, d, h, mi, n = m.groups()
+        months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        return f"Mate in {n} · {months[int(mo) - 1]} {int(d)} {h}:{mi}"
+
+    def _share_status_label(self, proof):
+        rec = self.shares.get(proof) or {}
+        name = self._share_short_name(proof)
+        if self._share_alive(proof):
+            done, total = rec.get("bar", (0, 1))
+            return f"{name} · {'previewing' if rec.get('preview') else f'sharing {done / max(1, total):.0%}'}"
+        st = load_json(self._share_state_path(proof), None) or {}
+        if st.get("finished"):
+            return f"{name} · done"
+        if st.get("sent"):
+            return f"{name} · paused, {st['sent']:,} sent"
+        return f"{name} · not started"
+
+    def _share_refresh_list(self):
+        self.share_list = [p for p in self.share_list if os.path.isfile(p) or self._share_alive(p)]
+        labels = [self._share_status_label(p) for p in self.share_list]
+        self.cb_share.configure(values=labels)
+        if self.share_proof in self.share_list:
+            self.cb_share.current(self.share_list.index(self.share_proof))
+        else:
+            self.cb_share.set("No proof chosen - use a Share button, or 'Use the current proof' under Options.")
+        n = len(self._share_running())
+        self.nb.tab(self.tab_adb, text=f"  AtomicDB ({n} sharing)  " if n else "  AtomicDB  ")
+
+    def _share_picked(self, _e=None):
+        i = self.cb_share.current()
+        if 0 <= i < len(self.share_list):
+            self._share_select(self.share_list[i])
+
+    def _share_select(self, proof):
+        self.share_proof = proof
+        rec = self._rec(proof)
+        self.settings["share_proof"] = proof
+        t = self.share_log
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        for line in rec["log"]:
+            t.insert("end", line + "\n")
+        t.see("end")
+        t.configure(state="disabled")
+        if self._share_alive(proof) or rec["phase"]:
+            self.v_share_counts.set(rec["counts"])
+            self.v_share_phase.set(rec["phase"])
+            done, total = rec["bar"]
+            self.share_bar.configure(maximum=max(1, total), value=done)
+        else:
+            self._share_show_saved()
+        self._share_refresh_list()
+        self._share_buttons()
+
     def share_use_current(self):
         if not self.current_proof or not os.path.isfile(self.current_proof):
             if not self.open_proof():
                 return
-        if self.share_job and self.share_job.is_alive():
-            if self.share_proof == self.current_proof:
-                return
-            if not messagebox.askyesno(APP_NAME, "Another proof is being shared. Pause it and switch to this one?\n"
-                                                 "(It can be resumed later from where it stopped.)"):
-                return
-            self.share_pause()
-        self.share_proof = self.current_proof
-        self.settings["share_proof"] = self.share_proof
+        self._share_select(self.current_proof)
         self.save_settings()
-        self._share_show_saved()
 
     def share_current_proof(self):
         """The Share buttons: pick the current proof and preview what sharing it would do."""
         self.nb.select(self.tab_adb)
         self.share_use_current()
-        if self.share_proof and not (self.share_job and self.share_job.is_alive()):
+        if self.share_proof and not self._share_alive(self.share_proof):
             self.share_start(preview=True)
 
     def _share_state_path(self, proof):
         return os.path.join(SHARES_DIR, os.path.basename(proof) + ".json")
 
     def _share_show_saved(self):
-        """Show where a share stands from its saved state (before or between runs)."""
+        """Show where the picked share stands from its saved state (before or between runs)."""
         if not self.share_proof:
-            self.v_share_title.set("No proof chosen - use a Share button, or 'Use the current proof'.")
+            self.v_share_counts.set("")
+            self.v_share_phase.set("Several proofs can be shared at once - each one waits on AtomicDB's workers "
+                                   "most of the time.")
+            self._share_refresh_list()
+            self._share_buttons()
             return
-        name = os.path.basename(self.share_proof)
         st = load_json(self._share_state_path(self.share_proof), None)
-        self.v_share_title.set(name)
         if not st:
             self.v_share_phase.set("Not shared yet. Preview first to see what it would send.")
             self.v_share_counts.set("")
@@ -4160,22 +4314,25 @@ class App:
             self.share_bar.configure(maximum=1, value=1)
         else:
             self.v_share_phase.set(f"Paused - {st.get('sent', 0)} requests sent so far. Press Start sharing to resume.")
+        self._share_refresh_list()
         self._share_buttons()
 
     def _share_buttons(self):
-        running = bool(self.share_job and self.share_job.is_alive())
+        running = self._share_alive(self.share_proof) if self.share_proof else False
         have = bool(self.share_proof)
         self.btn_share_preview.state(["!disabled"] if have and not running else ["disabled"])
         self.btn_share_start.state(["!disabled"] if have and not running else ["disabled"])
         self.btn_share_pause.state(["!disabled"] if running else ["disabled"])
         self.btn_share_withdraw.state(["!disabled"] if have and self.adb_user else ["disabled"])
 
-    def share_start(self, preview=False):
-        if not self.share_proof or not os.path.isfile(self.share_proof):
+    def share_start(self, preview=False, proof=None):
+        proof = proof or self.share_proof
+        if not proof or not os.path.isfile(proof):
             self.share_use_current()
-            if not self.share_proof:
+            proof = self.share_proof
+            if not proof:
                 return
-        if self.share_job and self.share_job.is_alive():
+        if self._share_alive(proof):
             return
         if not preview and not (self.adb_user and self.adb_pass):
             self.adb_sign_in_dialog()
@@ -4187,74 +4344,147 @@ class App:
         except ValueError:
             messagebox.showwarning(APP_NAME, "The sharing settings must be whole numbers.")
             return
-        st = load_json(self._share_state_path(self.share_proof), {})
+        rec = self._rec(proof)
+        st = load_json(self._share_state_path(proof), {})
         if st.get("reach") and st.get("reach") != reach and st.get("sent"):
             reach = st["reach"]  # keep a running share consistent with what it already asked for
             self.v_adb_reach.set(str(reach))
         mode = self.v_adb_mode.get()
-        key = (self.share_proof, mode, reach)
-        if not preview and getattr(self, "_confirmed_for", None) != key:
+        if st.get("sent") and st.get("mode") in ("top", "bottom") and st["mode"] != mode and not st.get("finished"):
+            mode = st["mode"]  # a share that has already sent requests carries on the way it started
+            self._share_log(f"Carrying on {'top-down' if mode == 'top' else 'bottom-up'}, the way this share started.",
+                            proof)
+        if not preview and rec["confirmed"] != (mode, reach):
             # show what it would take, and ask, before anything is sent
-            self._start_after_preview = True
+            rec["start_after"] = True
             preview = True
-        self._share_mode = mode
+        rec["mode"] = mode
         self.save_settings()
-        pgn = os.path.join(CACHE_DIR, os.path.basename(self.share_proof) + ".pgn")
-        self._share_args = (preview, reach, most, poll, pgn)
-        if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and \
-                os.path.getmtime(pgn) >= os.path.getmtime(self.share_proof):
-            return self._share_launch()
+        pgn = os.path.join(CACHE_DIR, os.path.basename(proof) + ".pgn")
+        rec["args"] = (preview, reach, most, poll, pgn)
+        if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and os.path.getmtime(pgn) >= os.path.getmtime(proof):
+            return self._share_launch(proof)
+        if proof not in self._sharepgn_wait:
+            self._sharepgn_wait.append(proof)
+        self._share_phase(proof, "Reading the proof...")
+        self._share_next_pgn()
+
+    def _share_next_pgn(self):
+        """Export the proofs waiting to be read, one at a time (provari reads one proof at a time here)."""
+        if not self._sharepgn_wait or self._sharepgn_for:
+            return
+        if self.aux.busy:
+            self.root.after(1000, self._share_next_pgn)
+            return
         exe = self.exe()
         if not exe:
+            self._sharepgn_wait.clear()
             return
+        proof = self._sharepgn_wait.pop(0)
+        pgn = self.shares[proof]["args"][4]
         os.makedirs(CACHE_DIR, exist_ok=True)
         self._forget_pgn(pgn)
-        self.v_share_phase.set("Reading the proof...")
-        self._run_aux([exe, "line", self.share_proof, "--pgn", pgn] + self.tb_read_args(), "sharepgn")
+        self._sharepgn_for = proof
+        if not self._run_aux([exe, "line", proof, "--pgn", pgn] + self.tb_read_args(), "sharepgn"):
+            self._sharepgn_for = None
+            self._sharepgn_wait.insert(0, proof)
+            self.root.after(1000, self._share_next_pgn)
 
-    def _share_launch(self):
-        preview, reach, most, poll, pgn = self._share_args
-        self.share_job = ShareJob(self.share_q, self._adb_client(), self.share_proof, pgn, reach=reach,
-                                  max_waiting=most, poll=poll, dry_run=preview, mode=self._share_mode)
+    def _sharepgn_done(self, rc, out, err):
+        proof, self._sharepgn_for = self._sharepgn_for, None
+        if proof:
+            if rc == 0 and os.path.isfile(self.shares[proof]["args"][4]):
+                self._share_launch(proof)
+            else:
+                msg = (err or out or f"provari exited with code {rc}").strip().splitlines()[-1]
+                self._share_phase(proof, "Couldn't read the proof: " + msg)
+        self.root.after(100, self._share_next_pgn)
+
+    def _share_phase(self, proof, text):
+        self._rec(proof)["phase"] = text
+        if proof == self.share_proof:
+            self.v_share_phase.set(text)
+
+    def _share_launch(self, proof):
+        rec = self.shares[proof]
+        preview, reach, most, poll, pgn = rec["args"]
+        rec["job"] = ShareJob(self.share_q, self._adb_client(), proof, pgn, reach=reach,
+                              max_waiting=most, poll=poll, dry_run=preview, mode=rec["mode"])
         if not preview:
-            self._confirmed_for = None
-        self.share_preview = preview
-        self.share_job.start()
-        if not preview:
-            self._awake("share", True)
-        how = "top-down" if self._share_mode == "top" else f"bottom-up from mate in {reach}"
-        self._share_log(f"Previewing {os.path.basename(self.share_proof)}." if preview
-                        else f"Sharing {os.path.basename(self.share_proof)} {how}.")
+            rec["confirmed"] = None
+        rec["preview"] = preview
+        rec["job"].start()
+        self._share_awake()
+        how = "top-down" if rec["mode"] == "top" else f"bottom-up from mate in {reach}"
+        self._share_log(f"Previewing {os.path.basename(proof)}." if preview
+                        else f"Sharing {os.path.basename(proof)} {how}.", proof)
+        self._share_refresh_list()
         self._share_buttons()
 
-    def _confirm_share(self):
-        if not self._share_estimate or self._share_estimate[0] != self.share_proof:
+    def _share_offer_resume(self):
+        """Offer to carry on with the shares that were running when the app closed."""
+        todo = [p for p in (self.settings.get("share_resume") or []) if isinstance(p, str) and os.path.isfile(p)]
+        todo = [p for p in todo if not (load_json(self._share_state_path(p), {}) or {}).get("finished")]
+        self.settings["share_resume"] = []
+        if not todo or not (self.adb_user and self.adb_pass):
             return
-        est, mode = self._share_estimate[2], self.v_adb_mode.get()
+        names = "\n".join("  " + os.path.basename(p) for p in todo[:8]) + ("\n  ..." if len(todo) > 8 else "")
+        if not messagebox.askyesno(APP_NAME, f"Carry on sharing with AtomicDB?\n\n{names}\n\n"
+                                             "They were being shared when Provari Solver closed."):
+            return
+        for p in todo:
+            st = load_json(self._share_state_path(p), {}) or {}
+            rec = self._rec(p)
+            mode, reach = st.get("mode") or "top", st.get("reach") or 12
+            rec["confirmed"], rec["mode"] = (mode, reach), mode
+            saved = (self.v_adb_mode.get(), self.v_adb_reach.get())
+            self.v_adb_mode.set(mode)
+            self.v_adb_reach.set(str(reach))
+            self.share_start(preview=False, proof=p)
+            self.v_adb_mode.set(saved[0])
+            self.v_adb_reach.set(saved[1])
+        self._share_mode_changed()
+        self.nb.select(self.tab_adb)
+        self._share_refresh_list()
+
+    def _share_awake(self):
+        self._awake("share", bool(self._share_running()))
+
+    def _confirm_share(self, proof):
+        rec = self.shares.get(proof)
+        if not rec or not rec["estimate"]:
+            return
+        if proof != self.share_proof:
+            self._share_select(proof)
+        reach, est = rec["estimate"]
+        mode = self.v_adb_mode.get()
         if est["root"] == "solved":
             messagebox.showinfo(APP_NAME, self._estimate_text(est, mode))
             return
         other = "bottom" if mode == "top" else "top"
-        if messagebox.askyesno(APP_NAME, self._estimate_text(est, mode) + "\n\nFor comparison - "
-                               + self._estimate_text(est, other) + "\n\nStart sharing "
+        if messagebox.askyesno(APP_NAME, os.path.basename(proof) + "\n\n" + self._estimate_text(est, mode)
+                               + "\n\nFor comparison - " + self._estimate_text(est, other) + "\n\nStart sharing "
                                + ("top-down" if mode == "top" else "bottom-up") + " now?\n\n"
                                "(Press No and open ⚙ Options to switch.)"):
-            self._confirmed_for = (self.share_proof, mode, self._share_estimate[1])
-            self.share_start(preview=False)
+            rec["confirmed"] = (mode, reach)
+            self.share_start(preview=False, proof=proof)
 
-    def share_pause(self):
-        if self.share_job and self.share_job.is_alive():
-            self.share_job.stop()
-            self.v_share_phase.set("Pausing after the current step...")
+    def share_pause(self, proof=None):
+        proof = proof or self.share_proof
+        if self._share_alive(proof):
+            self.shares[proof]["job"].stop()
+            self._share_phase(proof, "Pausing after the current step...")
 
     def share_withdraw(self):
-        if not self.share_proof or not self.adb_user:
+        proof = self.share_proof
+        if not proof or not self.adb_user:
             return
-        st = load_json(self._share_state_path(self.share_proof), {})
+        st = load_json(self._share_state_path(proof), {})
         mine = {k for k, r in (st.get("requested") or {}).items() if not r.get("done_t")}
-        if not messagebox.askyesno(APP_NAME, "Pause this share and cancel its requests that AtomicDB hasn't started?"):
+        if not messagebox.askyesno(APP_NAME, f"Pause sharing {os.path.basename(proof)} and cancel its requests "
+                                             "that AtomicDB hasn't started?"):
             return
-        self.share_pause()
+        self.share_pause(proof)
         client = self._adb_client()
 
         def work():
@@ -4264,26 +4494,40 @@ class App:
                 for k, t in queue_now.items():
                     if k in mine and t.get("state") == "PENDING" and t.get("task_id"):
                         n += bool(client.cancel(t["task_id"]))
-                self.share_q.put(("share", {"log": f"Withdrew {n} waiting request{'s' if n != 1 else ''}."}))
+                self.share_q.put(("share", {"proof": proof, "log": f"Withdrew {n} waiting request{'s' if n != 1 else ''}."}))
             except AtomicDBError as e:
-                self.share_q.put(("share", {"log": f"Couldn't withdraw: {e}"}))
+                self.share_q.put(("share", {"proof": proof, "log": f"Couldn't withdraw: {e}"}))
         threading.Thread(target=work, daemon=True).start()
 
-    def _share_log(self, text):
-        t = self.share_log
-        t.configure(state="normal")
-        t.insert("end", time.strftime("%H:%M  ") + text + "\n")
-        t.see("end")
-        t.configure(state="disabled")
+    def _share_log(self, text, proof=None):
+        proof = proof or self.share_proof
+        line = time.strftime("%H:%M  ") + text
+        if proof:
+            rec = self._rec(proof)
+            rec["log"].append(line)
+            del rec["log"][:-500]
+        if proof == self.share_proof:
+            t = self.share_log
+            t.configure(state="normal")
+            t.insert("end", line + "\n")
+            t.see("end")
+            t.configure(state="disabled")
 
     def _share_event(self, m):
+        proof = m.get("proof") or self.share_proof
+        if not proof:
+            return
+        rec = self._rec(proof)
+        here = proof == self.share_proof
         if "log" in m:
-            self._share_log(m["log"])
+            self._share_log(m["log"], proof)
         if "plan" in m:
-            self.share_bar.configure(maximum=max(1, m["plan"]))
+            rec["bar"] = (rec["bar"][0], max(1, m["plan"]))
+            if here:
+                self.share_bar.configure(maximum=max(1, m["plan"]))
         if "progress" in m:
             p = m["progress"]
-            self.share_bar.configure(maximum=max(1, p["total"]), value=p["done"])
+            rec["bar"] = (p["done"], max(1, p["total"]))
             pct = p["done"] / max(1, p["total"])
             parts = [f"{p['done']:,} of {p['total']:,} positions confirmed by AtomicDB ({pct:.0%})",
                      *([f"{self._hours(p['eta'] / 3600)} left at the current pace"] if p.get("eta") else []),
@@ -4292,49 +4536,62 @@ class App:
                 parts.append(f"{p['deferred']} short defences held back")
             if p.get("conflicts"):
                 parts.append(f"{p['conflicts']} disagreement{'s' if p['conflicts'] != 1 else ''}!")
-            self.v_share_counts.set("  ·  ".join(parts))
+            rec["counts"] = "  ·  ".join(parts)
+            if here:
+                self.share_bar.configure(maximum=max(1, p["total"]), value=p["done"])
+                self.v_share_counts.set(rec["counts"])
         if "preview" in m:
             est = m["preview"]
-            self._share_estimate = (self.share_proof, self.share_job.reach, est)
-            self._share_log("Preview (nothing was sent):")
+            rec["estimate"] = (rec["job"].reach if rec["job"] else 12, est)
+            self._share_log("Preview (nothing was sent):", proof)
             for mode in ("top", "bottom"):
-                self._share_log("  " + self._estimate_text(est, mode))
+                self._share_log("  " + self._estimate_text(est, mode), proof)
         phase = m.get("phase")
         if phase == "planning":
-            self.v_share_phase.set("Reading the proof...")
+            self._share_phase(proof, "Reading the proof...")
         elif phase == "checking":
-            self.v_share_phase.set("Asking AtomicDB...")
+            self._share_phase(proof, "Asking AtomicDB...")
         elif phase == "waiting":
-            self.v_share_phase.set(f"Waiting for AtomicDB's workers - next check at "
-                                   f"{time.strftime('%H:%M', time.localtime(m['next_round']))}.")
+            self._share_phase(proof, f"Waiting for AtomicDB's workers - next check at "
+                                     f"{time.strftime('%H:%M', time.localtime(m['next_round']))}.")
         elif phase == "done":
-            self.v_share_phase.set("✔ Done: AtomicDB has re-solved this proof's starting position.")
-            self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!")
-            self._awake("share", False)
+            self._share_phase(proof, "✔ Done: AtomicDB has re-solved this proof's starting position.")
+            self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!", proof)
         elif phase == "previewed":
-            self.v_share_phase.set("Preview finished - press Start sharing to begin.")
-            if self._start_after_preview:
-                self._start_after_preview = False
-                self.root.after(250, self._confirm_share)
+            self._share_phase(proof, "Preview finished - press Start sharing to begin.")
+            if rec["start_after"]:
+                rec["start_after"] = False
+                self.root.after(250, lambda: self._confirm_share(proof))
         elif phase == "stopped":
-            self.v_share_phase.set("Paused. Press Start sharing to resume from where it stopped.")
-            self._awake("share", False)
+            self._share_phase(proof, "Paused. Press Start sharing to resume from where it stopped.")
         elif phase == "error":
-            self.v_share_phase.set("Stopped: " + m["error"])
-            self._share_log("Stopped: " + m["error"])
-            self._awake("share", False)
+            self._share_phase(proof, "Stopped: " + m["error"])
+            self._share_log("Stopped: " + m["error"], proof)
         if phase in ("done", "previewed", "stopped", "error"):
-            self.root.after(200, self._share_buttons)
+            self.root.after(200, lambda: (self._share_awake(), self._share_refresh_list(), self._share_buttons()))
+        elif phase or "progress" in m:
+            self._share_refresh_list()
 
     def on_close(self):
+        sharing = self._share_running()
+        if sharing:
+            n = len(sharing)
+            if not messagebox.askyesno(APP_NAME, f"{n} proof{'s are' if n != 1 else ' is'} being shared with AtomicDB. "
+                                                 "Pause and quit?\n\nRequests already sent stay in AtomicDB's queue, and "
+                                                 "next time Provari Solver will offer to carry on from where it stopped."):
+                return
+        self.settings["share_resume"] = sharing
+        self.save_settings()
         if self.runner.busy:
             if not messagebox.askyesno(APP_NAME, "provari is still running. Stop it and quit?"):
                 return
             self.runner.stop()
         self.aux.stop()
-        if self.share_job and self.share_job.is_alive():
-            self.share_job.stop()
-            self.share_job.join(3)
+        jobs = [r["job"] for r in self.shares.values() if r["job"] and r["job"].is_alive()]
+        for j in jobs:
+            j.stop()
+        for j in jobs:
+            j.join(3)
         for _, tree in self._proof_cache.values():
             tree.close()
         self.save_settings()
