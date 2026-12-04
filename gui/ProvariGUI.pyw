@@ -2549,6 +2549,7 @@ class App:
             self._share_show_saved()
         self._share_mode_changed()
         self.root.after(1500, self._share_offer_resume)
+        self.root.after(5000, self._trim_pgn_cache)
         self.apply_theme()
         self.refresh_position()
         if s.get("proof") and os.path.isfile(s["proof"]):
@@ -3641,24 +3642,55 @@ class App:
             if old == path:
                 break
             self._proof_cache.pop(old)[1].close()
-        self._trim_pgn_cache(keep={tree._file.name for _, tree in self._proof_cache.values()})
+        self._trim_pgn_cache()
         self._enter_proof(tree)
 
-    def _trim_pgn_cache(self, keep, max_files=6):
-        """Exports can be hundreds of MB: keep only the most recently used ones."""
+    PGN_CACHE_FILES = 6                 # PGN exports kept for the explorer and for sharing ...
+    PGN_CACHE_BYTES = 3 * 1024 ** 3     # ... and at most this much of them (with their indexes)
+
+    def _trim_pgn_cache(self):
+        """PGN exports of proofs (with their .idx) are only a cache: provari writes them again from
+        the .pvr whenever they're needed, and a big proof's export can run to a gigabyte. Kept: the
+        ones a proof open in the explorer or a share that is running, waiting or paused (it will
+        carry on) reads. Deleted: the ones of shares that have finished, and beyond the most recently
+        used few (PGN_CACHE_FILES, PGN_CACHE_BYTES), the rest."""
+        def export(proof):
+            return os.path.normcase(os.path.join(CACHE_DIR, os.path.basename(proof) + ".pgn"))
+        keep, done = set(), set()
+        for _, tree in self._proof_cache.values():
+            if getattr(tree, "_file", None):
+                keep.add(os.path.normcase(tree._file.name))
+        for proof in set(self.share_list) | set(self.shares) | set(self._sharepgn_wait) | {self._sharepgn_for}:
+            if not proof:
+                continue
+            if self._share_alive(proof) or proof in self._sharepgn_wait or proof == self._sharepgn_for:
+                keep.add(export(proof))
+            elif (load_json(self._share_state_path(proof), {}) or {}).get("finished"):
+                done.add(export(proof))
+            else:
+                keep.add(export(proof))  # paused or previewed: Start sharing reads it again
         try:
             files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".pgn")),
                            key=os.path.getmtime, reverse=True)
         except OSError:
             return
-        for f in files[max_files:]:
-            if f in keep:
+        def size(f):
+            return sum(os.path.getsize(x) for x in (f, f + ".idx") if os.path.isfile(x))
+        in_use = [f for f in files if os.path.normcase(f) in keep]
+        kept_files, kept_bytes = len(in_use), sum(size(f) for f in in_use)  # these count towards the limits
+        for f in files:
+            key = os.path.normcase(f)
+            if key in keep:
+                continue
+            size_f = size(f)
+            if key not in done and kept_files < self.PGN_CACHE_FILES and kept_bytes + size_f <= self.PGN_CACHE_BYTES:
+                kept_files, kept_bytes = kept_files + 1, kept_bytes + size_f
                 continue
             for x in (f, f + ".idx"):
                 try:
                     os.remove(x)
                 except OSError:
-                    pass
+                    pass  # still open somewhere: next time
 
     def _enter_proof(self, tree):
         if self.mode == "edit":
@@ -5370,6 +5402,7 @@ class App:
         if proof:
             if rc == 0 and os.path.isfile(self.shares[proof]["args"][4]):
                 self._share_launch(proof)
+                self._trim_pgn_cache()
             else:
                 msg = (err or out or f"provari exited with code {rc}").strip().splitlines()[-1]
                 self._share_phase(proof, "Couldn't read the proof: " + msg)
@@ -5532,6 +5565,7 @@ class App:
         elif phase == "done":
             self._share_phase(proof, "✔ Done: AtomicDB has re-solved this proof's starting position.")
             self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!", proof)
+            self.root.after(3000, self._trim_pgn_cache)  # its PGN export isn't needed any more
         elif phase == "previewed":
             self._share_phase(proof, "Preview finished - press Start sharing to begin.")
             if rec["start_after"]:
