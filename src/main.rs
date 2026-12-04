@@ -139,7 +139,7 @@ static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 
 /// The most moves a partial proof writes: past them, every position not
 /// proven is left open.
-const PARTIAL_MOST: usize = 2_000_000;
+const PARTIAL_MOST: usize = 400_000;
 
 /// Watches standard input for a line `stop`, which stops the search
 /// (`STOP`). A program that runs provari can so stop it and still have its
@@ -1716,6 +1716,83 @@ mod tests {
             "JSON lines prove wins for the side to move only"
         );
         assert!(parse(&args(&["--attacker", "red"])).is_err());
+    }
+
+    /// `--outside` ends lines at positions declared won, which the proof
+    /// lists and the checker takes only when told to; `--partial` writes
+    /// what a search without a win has, its unproven positions left open.
+    #[test]
+    fn outside_verdicts_and_partial_proofs() {
+        use provari::format;
+        use std::fs;
+        let args =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
+        let dir = std::env::temp_dir().join(format!("provari-outside-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Black to move loses in 9; after 8... d5, White wins in 8.
+        let fen = "r3kbn1/p4Np1/3p1p1r/1p2p2p/8/1QP5/PP1PPPPP/R1B1KB1R b KQq - 2 8";
+        let after = "r3kbn1/p4Np1/5p1r/1p1pp2p/8/1QP5/PP1PPPPP/R1B1KB1R w KQq - 0 9";
+        let verdicts = dir.join("outside.txt");
+        fs::write(&verdicts, format!("{after}\twhite\t8\n")).unwrap();
+        let proof = dir.join("p.pvr");
+        let (_, options) = parse(&args(&[
+            "--nodes",
+            "2000000",
+            "--attacker",
+            "white",
+            "--outside",
+            verdicts.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let inputs = Inputs::open(&options, false).unwrap();
+        let result = run(fen, options.attacker, &options, &inputs, Some(&proof));
+        assert_eq!(result["found"], json!(true), "{result}");
+        assert_eq!(result["outside"], json!(1), "{result}");
+        let (header, indices) = format::read(&proof).unwrap().unwrap();
+        assert_eq!(header.outside.len(), 1);
+        assert!(
+            header.outside[0]
+                .0
+                .starts_with("r3kbn1/p4Np1/5p1r/1p1pp2p/")
+        );
+        let bytes = fs::read(&proof).unwrap();
+        let checked = provari::check::check_proof("p", &bytes, None);
+        assert_eq!(checked["valid"], Value::Null, "{checked}");
+        let (_, _, _, leaves) = format::strategy_leaves(&header, &indices, None).unwrap();
+        assert_eq!(leaves.outside.len(), 1);
+
+        // A tiny budget proves nothing: the partial proof leaves positions open.
+        let (_, options) = parse(&args(&[
+            "--nodes",
+            "300",
+            "--attacker",
+            "white",
+            "--partial",
+        ]))
+        .unwrap();
+        let inputs = Inputs::open(&options, false).unwrap();
+        let result = run(fen, options.attacker, &options, &inputs, Some(&proof));
+        assert_eq!(result["found"], json!(false), "{result}");
+        let partial = dir.join("p-partial.pvr");
+        assert_eq!(
+            result["partial"],
+            json!(partial.display().to_string()),
+            "{result}"
+        );
+        let (header, indices) = format::read(&partial).unwrap().unwrap();
+        assert!(header.open > 0);
+        assert_eq!(result["partial_open"], json!(header.open));
+        let (_, _, _, leaves) = format::strategy_leaves(&header, &indices, None).unwrap();
+        assert!(!leaves.open.is_empty());
+        let checked = provari::check::check_proof("p", &fs::read(&partial).unwrap(), None);
+        assert_eq!(checked["valid"], json!(false), "{checked}");
+        assert!(
+            checked["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("a partial proof")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `--threads` searches with threads that share the memory: they find

@@ -339,7 +339,7 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
             duration(found_ms),
             nodes(found_nodes)
         ));
-        if result["shortest"] == true && number("first_mate").is_some() {
+        if result["shortest"] == true && number("first_mate").is_some() && !outside {
             text.push_str(" No shorter win exists.");
         }
         let line = plies(root, attacker, list("line"), &[]);
