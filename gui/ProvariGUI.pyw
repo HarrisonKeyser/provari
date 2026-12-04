@@ -2433,7 +2433,10 @@ class App:
         lk = str(s.get("adb_lookups", 300))
         self.v_adb_lookups = tk.StringVar(value="300" if lk == "2000" else lk)
         self.live = None
-        self.v_partial = tk.BooleanVar(value=bool(s.get("partial", True)))
+        # partial proofs when a search ends without a win: ask at Stop (the default), always, or never
+        pm = s.get("partial_mode") or ("never" if s.get("partial") is False else "ask")
+        self.v_partial = tk.StringVar(value={"ask": "Ask when I stop", "always": "Always save",
+                                             "never": "Never save"}.get(pm, "Ask when I stop"))
         self.prep_q, self.prep = queue.Queue(), None
         self.share_q, self.shares = queue.Queue(), {}
         self._sharepgn_wait, self._sharepgn_for = [], None
@@ -2838,6 +2841,7 @@ class App:
         ceil = ttk.Checkbutton(opts, text="Use AtomicDB to determine ceiling", variable=self.v_adb_ceiling,
                                style="Switch.TCheckbutton")
         ceil.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.sw_adb_ceiling = ceil
         Tooltip(ceil, "Before searching, ask AtomicDB whether it already knows a win from this position.\n"
                       "If it does, provari only looks for wins at least that short (Max moves), which is\n"
                       "usually much faster. Max moves you set yourself still applies if it's lower.")
@@ -3070,13 +3074,18 @@ class App:
         bt.pack(side="left", padx=8)
         bt.bind("<<ComboboxSelected>>", lambda e: (self.apply_theme(), self.save_settings()))
         ttk.Button(look, text="Show provari version", command=self.show_version).pack(side="left", padx=(16, 0))
-        pp = ttk.Checkbutton(look, text="Save partial proofs when a search stops", variable=self.v_partial,
-                             style="Switch.TCheckbutton", command=self.save_settings)
-        pp.pack(side="left", padx=(16, 0))
-        Tooltip(pp, "When a search ends without a win - you press Stop, or its time or memory runs out -\n"
-                    "save what it had proven so far as a partial proof (…-partial.pvr), with the lines it\n"
-                    "hadn't proven left open. You can explore it on the board.\n"
-                    "Needs the provari that comes with this app.")
+        ppl = ttk.Label(look, text="Partial proofs")
+        ppl.pack(side="left", padx=(16, 0))
+        pp = ttk.Combobox(look, textvariable=self.v_partial, state="readonly", width=15,
+                          values=["Ask when I stop", "Always save", "Never save"])
+        pp.pack(side="left", padx=8)
+        pp.bind("<<ComboboxSelected>>", lambda e: self.save_settings())
+        tip = ("When a search ends without a win, it can save what it had proven so far as a partial proof\n"
+               "(…-partial.pvr), with the lines it hadn't proven left open, to explore on the board.\n\n"
+               "Ask when I stop: Stop asks whether to save one; a search whose time or memory runs out saves "
+               "one.\nAlways save / Never save: no question.\n\nNeeds the provari that comes with this app.")
+        Tooltip(ppl, tip)
+        Tooltip(pp, tip)
         ttk.Label(tab_s, text=f"Proofs are saved in {PROOFS_DIR}", style="Hint.TLabel").grid(
             row=3, column=0, sticky="w", pady=(10, 0))
         help_txt = (
@@ -3221,16 +3230,23 @@ class App:
             self.settings_panel.grid_forget()
         self._update_summary()
 
+    def _partial_mode(self):
+        return {"Always save": "always", "Never save": "never"}.get(self.v_partial.get(), "ask")
+
     def _adb_partner_changed(self):
-        """Work with AtomicDB does everything Solve using AtomicDB does: that switch shows on, and stays
-        on, while it is."""
+        """Work with AtomicDB does everything the other two AtomicDB switches do: they show on, and
+        stay on, while it is."""
+        pairs = ((self.v_adb_solve, self.sw_adb_solve), (self.v_adb_ceiling, self.sw_adb_ceiling))
         if self.v_adb_partner.get():
-            self._solve_before_partner = self.v_adb_solve.get()
-            self.v_adb_solve.set(True)
-            self.sw_adb_solve.state(["disabled"])
+            self._before_partner = [v.get() for v, _ in pairs]
+            for v, sw in pairs:
+                v.set(True)
+                sw.state(["disabled"])
         else:
-            self.sw_adb_solve.state(["!disabled"])
-            self.v_adb_solve.set(getattr(self, "_solve_before_partner", self.v_adb_solve.get()))
+            before = getattr(self, "_before_partner", [v.get() for v, _ in pairs])
+            for (v, sw), was in zip(pairs, before):
+                sw.state(["!disabled"])
+                v.set(was)
 
     def _update_summary(self):
         t = "no time limit" if self.v_unlimited.get() else f"{self.v_seconds.get()} s"
@@ -4169,7 +4185,7 @@ class App:
         self.write_log("")
         self.write_log(f"Proving  {fen}", "head")
         feats = provari_features(exe)
-        self.job["partial"] = self.v_partial.get() and "--partial" in feats
+        self.job["partial"] = self._partial_mode() != "never" and "--partial" in feats
         self.job["partner"] = self.v_adb_partner.get() and "--outside" in feats
         if self.v_adb_partner.get() and "--outside" not in feats:
             self.write_log("Work with AtomicDB needs the provari that comes with Provari Solver; this one "
@@ -4388,6 +4404,15 @@ class App:
             return
         if self.runner.busy:
             stoppable = self.current_run == "prove" and getattr(self, "run_stoppable", False)
+            if stoppable and self._partial_mode() == "ask":
+                answer = messagebox.askyesnocancel(
+                    APP_NAME, "Stop the search?\n\nSave what it has found so far as a partial proof? You can "
+                              "explore it on the board; the lines it hasn't proven are marked open.\n\n"
+                              "Yes: stop and save it.   No: stop without saving.   Cancel: keep searching.\n\n"
+                              "(Settings tab: Partial proofs, to stop asking.)")
+                if answer is None or not self.runner.busy:
+                    return
+                stoppable = bool(answer)
             self.runner.stop(grace=120 if stoppable else 0)
             self.set_status("Stopping - saving what the search found so far..." if stoppable else "Stopping...")
 
@@ -4891,7 +4916,7 @@ class App:
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
-             "partial": self.v_partial.get(), "bundled_provari": self.settings.get("bundled_provari", ""),
+             "partial_mode": self._partial_mode(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
              "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
              **({"atomicdb_url": self.settings["atomicdb_url"]} if self.settings.get("atomicdb_url") else {})}
