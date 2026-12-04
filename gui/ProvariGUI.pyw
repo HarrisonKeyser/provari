@@ -188,6 +188,29 @@ def find_provari():
     return found[0] if found else ""
 
 
+# provari built with AtomicDB support (--outside, --partial), shipped beside the app
+BUNDLED_PROVARI = os.path.join(APP_DIR, "provari", EXE_NAME)
+_FEATURES = {}
+
+
+def provari_features(exe):
+    """The newer options this provari knows, from its --help: '--outside' (positions declared won
+    elsewhere, taken as settled) and '--partial' (partial proofs, stop on request)."""
+    try:
+        key = (exe, os.path.getmtime(exe))
+    except (OSError, TypeError):
+        return set()
+    if key not in _FEATURES:
+        try:
+            kw = {"creationflags": 0x08000000} if IS_WIN else {}
+            out = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=15, **kw)
+            text = (out.stdout or "") + (out.stderr or "")
+        except Exception:
+            text = ""
+        _FEATURES[key] = {f for f in ("--outside", "--partial") if f in text}
+    return _FEATURES[key]
+
+
 def find_tablebases():
     dirs = []
     for root in (APP_DIR, PARENT_DIR):
@@ -223,13 +246,15 @@ class Runner:
     def busy(self):
         return self.proc is not None
 
-    def start(self, args, tag):
+    def start(self, args, tag, stoppable=False):
+        """`stoppable`: provari runs with --partial and stops when told to on its input, writing
+        its partial proof, rather than being ended at once."""
         self.stopped = False
         kw = {}
         if IS_WIN:
             kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW: no console pops up
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, cwd=APP_DIR, **kw)
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE if stoppable else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=APP_DIR, **kw)
         proc = self.proc
         t_out = threading.Thread(target=self._pump, args=(proc.stdout, "out"), daemon=True)
         t_err = threading.Thread(target=self._pump, args=(proc.stderr, "err"), daemon=True)
@@ -291,13 +316,34 @@ class Runner:
         else:
             self.q.put(("line", kind, text))
 
-    def stop(self):
-        if self.proc is not None:
-            self.stopped = True
+    def stop(self, grace=0):
+        """Stop provari: at once, or, with `grace` seconds and a stoppable run, by asking it to stop
+        (it then writes its partial proof) and ending it only if it hasn't within the grace."""
+        proc = self.proc
+        if proc is None:
+            return
+        self.stopped = True
+        if grace and proc.stdin is not None:
             try:
-                self.proc.terminate()
+                proc.stdin.write(b"stop\n")
+                proc.stdin.flush()
+
+                def later():
+                    try:
+                        proc.wait(grace)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                threading.Thread(target=later, daemon=True).start()
+                return
             except Exception:
                 pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
 
 
@@ -693,17 +739,28 @@ class GameModel:
         return g
 
 
+def proof_note(comment):
+    """What provari's PGN comment says about a line, beyond 'mate in N': 'outside' where an outside
+    verdict (AtomicDB) settles it, 'open' where a partial proof leaves it open, else None."""
+    c = comment or ""
+    if "outside verdict" in c:
+        return "outside"
+    if re.search(r"\bopen\b", c):
+        return "open"
+    return None
+
+
 class LazyNode:
     """A position in a proof read lazily from provari's PGN export: its moves, board and
     'mate in N' are only worked out when the explorer looks at it."""
 
     __slots__ = ("tree", "parent", "san", "cont", "comment", "turn_before", "number",
-                 "_children", "_move", "_fen", "_value")
+                 "_children", "_move", "_fen", "_value", "_open")
 
     def __init__(self, tree, parent, san, cont, comment, turn_before, number, fen=None):
         self.tree, self.parent, self.san, self.cont, self.comment = tree, parent, san, cont, comment
         self.turn_before, self.number = turn_before, number
-        self._children = self._move = self._value = None
+        self._children = self._move = self._value = self._open = None
         self._fen = fen
 
     def _resolve(self):
@@ -744,6 +801,19 @@ class LazyNode:
                 self._value = max(((1 if c.turn_before == att else 0) + c.value for c in self.children), default=0)
         return self._value
 
+    @property
+    def open(self):
+        """Whether a line below ends open (a partial proof's): the value is then a lower bound."""
+        if self._open is None:
+            note = proof_note(self.comment)
+            if note == "open":
+                self._open = True
+            elif note == "outside" or "mate in" in (self.comment or "") or not self.tree.partial:
+                self._open = False
+            else:
+                self._open = any(c.open for c in self.children)
+        return self._open
+
     def path(self):
         out, n = [], self
         while n.parent is not None:
@@ -764,6 +834,7 @@ class LazyProof:
         from bisect import bisect_left
         self._bisect = bisect_left
         self.path = proof_path
+        self.partial = "-partial" in os.path.basename(proof_path or "")
         self._file = open(pgn_path, "rb")
         self.mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
         head = self.mm[:8192].decode("utf-8", "replace")
@@ -1448,6 +1519,72 @@ def cred_delete():
             pass
 
 
+def atomicdb_survey(client, fen, attacker_white, lookups=0, cancelled=lambda: False, progress=None):
+    """What AtomicDB knows near a position, for a search: its row for the position itself, the
+    ceiling (the attacker moves of the win AtomicDB knows from there, if it knows one) and, with
+    `lookups` > 0, the positions it declares won, from a breadth-first walk of its tree from there
+    of at most that many lookups: [(fen, 'white'|'black', moves or None)].
+
+    A row's move list gives every explored child's status, so each lookup settles all the
+    children it lists; only children AtomicDB has analysed but not solved are looked up in turn.
+    AtomicDB's 'mate' on a move counts the attacker's moves along it, that move included when the
+    attacker makes it - so the child's own count is one less then."""
+    from collections import deque
+    win = {"WHITE_WIN": "white", "BLACK_WIN": "black"}
+    attacker = "white" if attacker_white else "black"
+    root_key = pos_key(fen)
+    seen, queue, found, done = {root_key}, deque([fen]), {}, 0
+    root_row = None
+    while queue and not cancelled():
+        f = queue.popleft()
+        row = client.query(f)
+        done += 1
+        if f is fen:
+            root_row = row
+        if progress:
+            progress(done, len(found))
+        if lookups <= 0:
+            break  # only the position itself was asked for
+        if row is None:
+            continue
+        b = chess.variant.AtomicBoard(f)
+        for m in row.get("moves") or []:
+            try:
+                mv = chess.Move.from_uci(m.get("uci") or "")
+                if mv not in b.legal_moves:
+                    continue
+            except ValueError:
+                continue
+            child = b.copy(stack=False)
+            child.push(mv)
+            if child.is_game_over():
+                continue
+            ck = pos_key(child.fen())
+            winner = win.get(m.get("status"))
+            if winner:
+                mate = m.get("mate")
+                moves = None
+                if isinstance(mate, int):
+                    moves = max(0, mate - 1) if (b.turn == (winner == "white")) else mate
+                if ck != root_key and ck not in found:
+                    found[ck] = (child.fen(), winner, moves)
+            elif (m.get("visits") or m.get("searched_nodes")) and ck not in seen:
+                seen.add(ck)
+                queue.append(child.fen())
+        if done >= lookups:
+            break
+    ceiling = None
+    if root_row and win.get(root_row.get("status")) == attacker:
+        b = chess.variant.AtomicBoard(fen)
+        mates = [m.get("mate") for m in root_row.get("moves") or [] if win.get(m.get("status")) == attacker]
+        if b.turn == attacker_white:
+            known = [x for x in mates if isinstance(x, int)]
+            ceiling = min(known) if known else None
+        elif mates and all(isinstance(x, int) for x in mates) and len(mates) == b.legal_moves.count():
+            ceiling = max(mates)
+    return {"row": root_row, "ceiling": ceiling, "outside": list(found.values()), "lookups": done}
+
+
 class ShareJob(threading.Thread):
     """Shares one proof with AtomicDB, a little at a time, until AtomicDB has re-solved its root.
 
@@ -1989,6 +2126,12 @@ class App:
         self.v_adb_max = tk.StringVar(value=str(s.get("adb_max", 100)))
         self.v_adb_poll = tk.StringVar(value=str(s.get("adb_poll", 60)))
         self.v_adb_mode = tk.StringVar(value=s.get("adb_mode", "top"))
+        # searching with AtomicDB: off unless turned on; partial proofs on
+        self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
+        self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
+        self.v_adb_lookups = tk.StringVar(value=str(s.get("adb_lookups", 2000)))
+        self.v_partial = tk.BooleanVar(value=bool(s.get("partial", True)))
+        self.prep_q, self.prep = queue.Queue(), None
         self.share_q, self.shares = queue.Queue(), {}
         self._sharepgn_wait, self._sharepgn_for = [], None
         self.share_proof = s.get("share_proof") if s.get("share_proof") and os.path.isfile(s["share_proof"]) else None
@@ -2014,7 +2157,8 @@ class App:
         self._apply_auto_state()
         self._apply_unlimited_state()
         self._toggle_settings(self.v_settings_open.get() and not self.compact)
-        for v in (self.v_seconds, self.v_threads, self.v_memory, self.v_use_tb, self.v_shorten, self.v_unlimited):
+        for v in (self.v_seconds, self.v_threads, self.v_memory, self.v_use_tb, self.v_shorten, self.v_unlimited,
+                  self.v_adb_ceiling, self.v_adb_solve):
             v.trace_add("write", lambda *a: self._update_summary())
         self.v_seconds.trace_add("write", lambda *a: self.update_recommendation())
         root.update_idletasks()
@@ -2386,6 +2530,21 @@ class App:
         tbs = ttk.Checkbutton(opts, text="Tablebases", variable=self.v_use_tb, style="Switch.TCheckbutton")
         tbs.grid(row=0, column=2, sticky="w")
         Tooltip(tbs, lambda: "Endgame tables (.atbw files) - they make endings much faster.\n" + (self.v_tb.get() or ""))
+        ceil = ttk.Checkbutton(opts, text="Use AtomicDB to determine ceiling", variable=self.v_adb_ceiling,
+                               style="Switch.TCheckbutton")
+        ceil.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        Tooltip(ceil, "Before searching, ask AtomicDB whether it already knows a win from this position.\n"
+                      "If it does, provari only looks for wins at least that short (Max moves), which is\n"
+                      "usually much faster. Max moves you set yourself still applies if it's lower.")
+        solve = ttk.Checkbutton(opts, text="Solve for AtomicDB", variable=self.v_adb_solve,
+                                style="Switch.TCheckbutton")
+        solve.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        Tooltip(solve, lambda: "Before searching, collect the positions near this one that AtomicDB already "
+                               "declares won (up to\n" f"{self.v_adb_lookups.get()} lookups, set on the AtomicDB "
+                               "tab). provari takes them as true and stops\nsearching wherever a line reaches one, "
+                               "so lines AtomicDB has solved cost nothing.\n\nThe proof then rests on AtomicDB's "
+                               "verdicts - made to help AtomicDB close positions:\nshare it with AtomicDB "
+                               "afterwards. Needs the provari that comes with this app.")
 
         ttk.Separator(sp).grid(row=4, column=0, columnspan=6, sticky="ew", pady=(10, 8))
         pc = ttk.Frame(sp)
@@ -2594,6 +2753,13 @@ class App:
         bt.pack(side="left", padx=8)
         bt.bind("<<ComboboxSelected>>", lambda e: (self.apply_theme(), self.save_settings()))
         ttk.Button(look, text="Show provari version", command=self.show_version).pack(side="left", padx=(16, 0))
+        pp = ttk.Checkbutton(look, text="Save partial proofs when a search stops", variable=self.v_partial,
+                             style="Switch.TCheckbutton", command=self.save_settings)
+        pp.pack(side="left", padx=(16, 0))
+        Tooltip(pp, "When a search ends without a win - you press Stop, or its time or memory runs out -\n"
+                    "save what it had proven so far as a partial proof (…-partial.pvr), with the lines it\n"
+                    "hadn't proven left open. You can explore it on the board.\n"
+                    "Needs the provari that comes with this app.")
         ttk.Label(tab_s, text=f"Proofs are saved in {PROOFS_DIR}", style="Hint.TLabel").grid(
             row=3, column=0, sticky="w", pady=(10, 0))
         help_txt = (
@@ -2687,7 +2853,11 @@ class App:
                  "AtomicDB's queue is shared by everyone, so a modest number leaves room for others;\n"
                  "your account allows up to 10,000 in all. A running share uses the number it started with."),
                 ("Check every (s)", self.v_adb_poll, 15, 3600,
-                 "How often to look at your queue and at positions whose requests finished."))):
+                 "How often to look at your queue and at positions whose requests finished."),
+                ("Solve for AtomicDB: look up", self.v_adb_lookups, 10, 100000,
+                 "With 'Solve for AtomicDB' on (Prove settings), how many AtomicDB positions to look up\n"
+                 "near the position before the search starts: about 18 a second. Each lookup also\n"
+                 "tells provari about every move AtomicDB has solved from that position."))):
             lab = ttk.Label(st, text=label)
             lab.grid(row=0, column=2 * i, sticky="w", padx=(0 if i == 0 else 14, 4))
             sp = ttk.Spinbox(st, textvariable=var, from_=lo, to=hi, width=6)
@@ -2735,6 +2905,10 @@ class App:
             parts.append("shortest win")
         if self.v_use_tb.get() and self.v_tb.get():
             parts.append("tablebases")
+        if self.v_adb_ceiling.get():
+            parts.append("AtomicDB ceiling")
+        if self.v_adb_solve.get():
+            parts.append("solving for AtomicDB")
         self.v_summary.set("  ·  ".join(parts))
 
     def _tool_changed(self):
@@ -3046,7 +3220,9 @@ class App:
         self.edit_btn.state(["disabled"])
         self.banner_explore.grid_forget()
         who = "White" if tree.attacker else "Black"
-        self.v_proof_title.set(f"{who} wins in {tree.length}  ·  {os.path.basename(tree.path)}")
+        partial = "-partial" in os.path.basename(tree.path)
+        self.v_proof_title.set((f"Partial proof for {who}" if partial else f"{who} wins in {tree.length}")
+                               + f"  ·  {os.path.basename(tree.path)}")
         self.set_status("Exploring the proof: play the defender's moves on the board, or click them below.")
         self._proof_refresh()
 
@@ -3111,25 +3287,51 @@ class App:
             t.insert("end", f"   {value_text}\n", ("val", tag))
 
         over = outcome_text(b)
+
+        def value_text(node, prefix=""):
+            note = proof_note(node.comment)
+            if note == "outside":
+                m = re.search(r"mate in (\d+)", node.comment)
+                return f"{prefix}AtomicDB win" + (f" in {m.group(1)}" if m else "")
+            if getattr(node, "open", False):
+                return f"{prefix}not proven yet" + (f" (at least {node.value} moves)" if node.value else "")
+            return f"{prefix}{att} wins in {node.value}"
+
         if not n.children:
+            note = proof_note(n.comment)
             if over:
                 t.insert("end", f"✔  {over}.\n", ("good",))
+            elif note == "outside":
+                t.insert("end", "✔  The proof ends here: AtomicDB declares this position won for "
+                                f"{att}, and provari took its word for it.\n", ("good",))
+            elif note == "open":
+                t.insert("end", "…  The partial proof leaves this position open: the search hadn't "
+                                "proven it yet.\n", ("warn",))
             else:
                 t.insert("end", "✔  The proof ends here: the tablebases show this position is won for "
                                 f"{att}.\n", ("good",))
         elif attacker_to_move:
-            t.insert("end", f"{att} to move  ·  wins in {n.value}\n", ("head",))
+            if getattr(n, "open", False):
+                t.insert("end", f"{att} to move  ·  the partial proof's move - not proven yet\n", ("head",))
+            else:
+                t.insert("end", f"{att} to move  ·  wins in {n.value}\n", ("head",))
             for c in n.children:
                 rest = c.value
+                if proof_note(c.comment) or getattr(c, "open", False):
+                    row(c, f"▶  {c.san}", value_text(c, "the move  ·  "), ("best",))
+                    continue
                 row(c, f"▶  {c.san}", "the winning move" + (f"  ·  then wins in {rest}" if rest else ""),
                     ("best",))
         else:
             dfd = "Black" if tree.attacker else "White"
-            t.insert("end", f"{dfd} to move  ·  every defence loses (longest: {att} wins in {n.value})\n",
-                     ("head",))
+            if getattr(n, "open", False):
+                t.insert("end", f"{dfd} to move  ·  some defences aren't proven to lose yet\n", ("head",))
+            else:
+                t.insert("end", f"{dfd} to move  ·  every defence loses (longest: {att} wins in {n.value})\n",
+                         ("head",))
             for c in sorted(n.children, key=lambda c: -c.value):
                 longest = c is n.children[0]
-                row(c, c.san, f"{att} wins in {c.value}" + ("  ·  longest defence" if longest else ""))
+                row(c, c.san, value_text(c) + ("  ·  longest defence" if longest else ""))
             others = b.legal_moves.count() - len(n.children)
             if others > 0:
                 t.insert("end", f"  + {others} other move{'s' if others != 1 else ''}: {att} wins at once\n", ("val",))
@@ -3562,7 +3764,7 @@ class App:
                 self.write_log(f"PGN export failed (code {rc}).", "err")
         self._aux_status("Ready")
 
-    def _run(self, args, tag, budget=None):
+    def _run(self, args, tag, budget=None, stoppable=False):
         if self.runner.busy:
             messagebox.showinfo(APP_NAME, "provari is already running. Press Stop first.")
             return False
@@ -3578,7 +3780,7 @@ class App:
             self.progress.start(15)
         self.write_log(self._cmd_text(args), "cmd")
         try:
-            self.runner.start(args, tag)
+            self.runner.start(args, tag, stoppable=stoppable)
         except OSError as e:
             self.progress.stop()
             self.write_log(f"Could not start provari: {e}", "err")
@@ -3625,6 +3827,15 @@ class App:
         self.nb.select(0)
         self.write_log("")
         self.write_log(f"Proving  {fen}", "head")
+        feats = provari_features(exe)
+        self.job["partial"] = self.v_partial.get() and "--partial" in feats
+        if self.v_adb_ceiling.get() or self.v_adb_solve.get():
+            return self._atomicdb_first(most, feats)
+        self._start_prove(most)
+
+    def _start_prove(self, most):
+        j = self.job
+        seconds, unlimited, who, memory = j["seconds"], j["unlimited"], j["who"], j["memory"]
         if self._launch_prove(most):
             if unlimited:
                 self.set_banner(f"Searching for a forced win for {who}...  (no time limit)", "run",
@@ -3633,6 +3844,87 @@ class App:
             else:
                 self.set_banner(f"Searching for a forced win for {who}...  (up to {seconds:g} s)", "run")
             self.set_status("Starting...")
+
+    def _atomicdb_first(self, most, feats):
+        """Ask AtomicDB first (in the background): the ceiling, and the positions it declares won."""
+        j = self.job
+        solve = self.v_adb_solve.get()
+        if solve and "--outside" not in feats:
+            self.write_log("Solve for AtomicDB needs the provari that comes with Provari Solver (it knows "
+                           "--outside); this one doesn't - searching without it.", "err")
+            solve = False
+        try:
+            lookups = max(1, int(self.v_adb_lookups.get())) if solve else 0
+        except ValueError:
+            lookups = 2000
+        fen, att_white = j["fen"], j["who"] == "White"
+        client = self._adb_client()
+        cancel = threading.Event()
+        self.prep = cancel
+        q = self.prep_q
+
+        def work():
+            try:
+                res = atomicdb_survey(client, fen, att_white, lookups, cancel.is_set,
+                                      lambda n, k: q.put(("progress", n, k)))
+                q.put(("done", res, most, solve))
+            except Exception as e:
+                q.put(("failed", str(e), most))
+        self._busy(True)
+        self.set_banner("Asking AtomicDB what it already knows about this position...", "run",
+                        f"Up to {lookups:,} lookups, about {lookups / 18:.0f} s at most." if solve else "")
+        self.set_status("Asking AtomicDB...")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _prep_event(self, m):
+        kind = m[0]
+        if kind == "progress":
+            self.set_status(f"Asking AtomicDB...  {m[1]:,} positions looked up, {m[2]:,} declared won")
+            return
+        cancelled = self.prep is None or self.prep.is_set()
+        self.prep = None
+        self._busy(False)
+        if cancelled:
+            self.set_banner("Stopped before the search started.", "warn")
+            self.set_status("Ready")
+            self.chain = None
+            return
+        most = m[2] if kind == "done" else m[2]
+        if kind == "failed":
+            self.write_log(f"AtomicDB couldn't be asked ({m[1]}) - searching without it.", "err")
+            return self._start_prove(most)
+        res, solve = m[1], m[3]
+        who = self.job["who"]
+        row = res["row"]
+        if row is None:
+            self.write_log("AtomicDB doesn't have this position in its tree yet.", "cmd")
+        else:
+            st = row.get("status")
+            self.write_log(f"AtomicDB: {st.replace('_', ' ').lower() if st else 'unknown'}"
+                           + (f" (mate in {res['ceiling']})" if res["ceiling"] else ""), "cmd")
+        if self.v_adb_ceiling.get():
+            c = res["ceiling"]
+            if c:
+                if most is None or c < most:
+                    most = c
+                self.write_log(f"AtomicDB knows a win in {c} for {who}: searching for wins in at most "
+                               f"{most} moves.", "good")
+            else:
+                self.write_log("AtomicDB knows no win here yet, so there is no ceiling.", "cmd")
+        if solve:
+            found = res["outside"]
+            self.write_log(f"AtomicDB: looked up {res['lookups']:,} positions near this one; "
+                           f"{len(found):,} are declared won, and provari takes them as settled.", "good")
+            if found:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                path = os.path.join(CACHE_DIR, "atomicdb-verdicts-"
+                                    + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("# positions AtomicDB declares won: FEN, winner, attacker moves if known\n")
+                    for fen_, winner, moves in found:
+                        f.write(f"{fen_}\t{winner}" + (f"\t{moves}" if moves is not None else "") + "\n")
+                self.job["outside"] = path
+        self._start_prove(most)
 
     def _launch_prove(self, most):
         j = self.job
@@ -3654,13 +3946,26 @@ class App:
             args += ["--most", str(most)]
         if j["shorten"] and not j["unlimited"]:
             args.append("--shorten")
+        if j.get("outside"):
+            args += ["--outside", j["outside"]]
+        # a partial proof only while no win is in hand (the first search of a chain)
+        stoppable = bool(j.get("partial")) and not (self.chain and self.chain.get("best"))
+        if stoppable:
+            args.append("--partial")
         args += j["tb"]
-        return self._run(args, "prove", budget=None if j["unlimited"] else float(j["seconds"]))
+        self.run_stoppable = stoppable
+        return self._run(args, "prove", budget=None if j["unlimited"] else float(j["seconds"]),
+                         stoppable=stoppable)
 
     def stop(self):
-        if self.runner.busy:
-            self.runner.stop()
+        if self.prep is not None:
+            self.prep.set()
             self.set_status("Stopping...")
+            return
+        if self.runner.busy:
+            stoppable = self.current_run == "prove" and getattr(self, "run_stoppable", False)
+            self.runner.stop(grace=120 if stoppable else 0)
+            self.set_status("Stopping - saving what the search found so far..." if stoppable else "Stopping...")
 
     def check_proof(self):
         exe = self.exe()
@@ -3672,7 +3977,8 @@ class App:
         self.nb.select(0)
         self.write_log("")
         self.write_log(f"Verifying  {self.current_proof}", "head")
-        if self._run([exe, "check", self.current_proof] + self.tb_args(), "check"):
+        extra = ["--outside"] if "--outside" in provari_features(exe) else []
+        if self._run([exe, "check", self.current_proof] + self.tb_args() + extra, "check"):
             self.set_banner("Verifying the proof with provari's independent checker...", "run")
 
     def explore(self):
@@ -3879,6 +4185,11 @@ class App:
             pass
         try:
             while True:
+                self._prep_event(self.prep_q.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            while True:
                 msg = self.aux.q.get_nowait()
                 if msg[0] == "line":
                     (self.aux_out if msg[1] == "out" else self.aux_err).append(msg[2])
@@ -3944,7 +4255,13 @@ class App:
         m_over = re.search(r"The game is over:[^\n]*", both)
         m_hard = re.search(r"Hardest line:\s*(.+)", both)
         m_full = re.search(r"filled (their|its) memory", both)
+        m_part = re.search(r"Partial proof written to (.+?) \(([\d.,]+[kMG]?) moves?, ([\d.,]+[kMG]?) "
+                           r"positions? left open\)", both)
+        partial = m_part.group(1).strip() if m_part and os.path.isfile(m_part.group(1).strip()) else None
+        m_outside = re.search(r"It ends lines at (\d+) positions? an outside verdict wins", both)
         took = fmt_duration(self.run_elapsed)
+        part_note = (f"Partial proof saved: what the search had proven, with {m_part.group(3)} positions "
+                     "still open - explore it on the board." if partial else "")
 
         if m_win and proof and m_len:  # name the file after the win's length, e.g. proof-...-in15.pvr
             named = proof[:-4] + f"-in{m_len.group(1)}.pvr"
@@ -3958,16 +4275,24 @@ class App:
             if self._chain_step(stopped, proof, m_win, m_len, m_long, m_nowin, m_full, took):
                 return
 
+        if partial:
+            self.write_log(f"Partial proof saved: {partial}  ({m_part.group(2)} moves written, "
+                           f"{m_part.group(3)} positions still open)", "good")
         if stopped:
-            detail = f"Last progress: {self.last_status}" if self.last_status else ""
-            self.set_banner(f"Stopped after {took} - no win found yet. (A stopped search writes no proof.)",
-                            "warn", detail)
+            detail = part_note or (f"Last progress: {self.last_status}" if self.last_status else "")
+            self.set_banner(f"Stopped after {took} - no win found yet." + (
+                "" if partial else " (A stopped search writes no proof.)"), "warn", detail)
             self.write_log(f"Stopped by you after {took}." + (f"  Last progress: {self.last_status}"
                                                                if self.last_status else ""), "err")
             result = f"Stopped after {took}"
         elif m_win:
             head = m_win.group(0).strip()
             detail = f"Line: {m_long.group(1).strip()}" if m_long else ""
+            if m_outside:
+                n_out = int(m_outside.group(1))
+                detail = (detail + "\n" if detail else "") + (
+                    f"It rests on {n_out} position{'s' if n_out != 1 else ''} AtomicDB declares won - "
+                    "share it with AtomicDB so its workers can close this position.")
             self.set_banner(f"\u2714  {head}", "win", detail)
             result = head
             if proof:
@@ -3984,11 +4309,13 @@ class App:
             detail = f"Hardest line: {m_hard.group(1).strip()}" if m_hard else (
                 f"Last progress: {self.last_status}" if self.last_status else "")
             self.set_banner(f"The search filled its memory after {took} without "
-                            "finding a win. Close other programs or raise Memory to search further.", "warn", detail)
+                            "finding a win. Close other programs or raise Memory to search further.", "warn",
+                            part_note or detail)
         elif m_notfound:
             result = "No win found in time"
             detail = f"Hardest line: {m_hard.group(1).strip()}" if m_hard else ""
-            self.set_banner("No win found within the time budget. Try more time, threads or memory.", "warn", detail)
+            self.set_banner("No win found within the time budget. Try more time, threads or memory.", "warn",
+                            part_note or detail)
         elif rc != 0:
             msg = (err.strip() or out.strip() or f"exit code {rc}").splitlines()[-1]
             result = "Error"
@@ -3996,7 +4323,10 @@ class App:
         else:
             result = (out.strip().splitlines() or ["Finished"])[0][:120]
             self.set_banner(result, "info")
-        self._add_history(result, proof)  # stopped runs are kept in the history too
+        if partial and not proof:
+            self.set_proof(partial)
+            result += "  (partial proof)"
+        self._add_history(result, proof or partial)  # stopped runs are kept in the history too
         self.set_status("Ready")
 
     def _chain_step(self, stopped, proof, m_win, m_len, m_long, m_nowin, m_full, took):
@@ -4048,7 +4378,7 @@ class App:
             self.set_banner("Verification stopped.", "warn")
             self.set_status("Ready")
             return
-        valid = None
+        valid, d = None, {}
         for line in both.splitlines():
             line = line.strip()
             if line.startswith("{"):
@@ -4060,8 +4390,18 @@ class App:
                     pass
         if valid is None and rc == 0:
             valid = True
-        if valid is True:
+        error = str(d.get("error") or "")
+        if valid is True and d.get("outside"):
+            n = d["outside"]
+            self.set_banner(f"✔  Proof verified, resting on {n} position{'s' if n != 1 else ''} AtomicDB "
+                            "declares won.", "win",
+                            "Every line checks; the win holds as long as AtomicDB's verdicts on those "
+                            "positions are right. Sharing it lets AtomicDB's workers confirm them.")
+        elif valid is True:
             self.set_banner("✔  Proof verified - the win is correct.", "win")
+        elif error.startswith("a partial proof"):
+            self.set_banner("This is a partial proof - it doesn't prove the win yet.", "warn",
+                            error[0].upper() + error[1:] + ".")
         elif valid is False:
             self.set_banner("✖  The checker rejected this proof.", "lose")
         else:
@@ -4072,6 +4412,18 @@ class App:
     # ---- start / close
     def _startup_checks(self):
         self._title_bar(self.v_theme.get() == "dark")
+        # the provari that comes with the app adds AtomicDB support and partial proofs: switch to it
+        # once (per build), unless the chosen one already has them
+        cur = self.v_exe.get().strip().strip('"')
+        if os.path.isfile(BUNDLED_PROVARI):
+            stamp = str(int(os.path.getmtime(BUNDLED_PROVARI)))
+            same = cur and os.path.normcase(os.path.abspath(cur)) == os.path.normcase(BUNDLED_PROVARI)
+            if not same and self.settings.get("bundled_provari") != stamp and \
+                    "--outside" not in provari_features(cur):
+                self.v_exe.set(BUNDLED_PROVARI)
+                self.write_log("Now using the provari that comes with Provari Solver - the same search, plus "
+                               "AtomicDB support and partial proofs.", "good")
+            self.settings["bundled_provari"] = stamp
         if not self.v_exe.get() or not os.path.isfile(self.v_exe.get()):
             self.set_banner("provari.exe was not found. Open the Settings tab and point to it.", "warn")
         else:
@@ -4091,7 +4443,9 @@ class App:
              "theme": self.v_theme.get(), "board_theme": self.v_board_theme.get(),
              "settings_open": self.v_settings_open.get(), "layout_version": 4,
              "adb_reach": self.v_adb_reach.get(), "adb_max": self.v_adb_max.get(), "adb_poll": self.v_adb_poll.get(),
-             "adb_mode": self.v_adb_mode.get(),
+             "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
+             "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
+             "partial": self.v_partial.get(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
              "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
              **({"atomicdb_url": self.settings["atomicdb_url"]} if self.settings.get("atomicdb_url") else {})}
@@ -4385,6 +4739,11 @@ class App:
             if not proof:
                 return
         if self._share_alive(proof):
+            return
+        if "-partial" in os.path.basename(proof):
+            messagebox.showinfo(APP_NAME, "This is a partial proof: it doesn't prove its starting position "
+                                          "yet, so there is nothing for AtomicDB to re-solve from it.\n\n"
+                                          "Share the proof once a search finds the win.")
             return
         if not preview and not (self.adb_user and self.adb_pass):
             self.adb_sign_in_dialog()
