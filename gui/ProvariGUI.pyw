@@ -1244,14 +1244,67 @@ class AtomicDBClient:
     def _creds(self):
         return {"username": self.username, "password": self.password}
 
-    def _call(self, path, params=None, data=None, timeout=45):
-        import urllib.request
-        import urllib.parse
+    _tls = threading.local()   # one kept-alive connection per thread
+    _ctx = None                # one TLS context for the whole app
+
+    def _send(self, method, path, body, headers, timeout):
+        """One HTTP exchange over this thread's kept-alive connection to AtomicDB.  Opening a new
+        HTTPS connection for every call would redo the TLS handshake and (on Windows) reload the
+        certificate store each time - real CPU work that, at ~18 calls a second, makes the window lag."""
+        import http.client
+        import ssl
         import urllib.error
-        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        import urllib.parse
+        import urllib.request
+        u = urllib.parse.urlsplit(self.base)
+        if urllib.request.getproxies().get(u.scheme):  # behind a proxy: let urllib handle it
+            if AtomicDBClient._ctx is None:
+                AtomicDBClient._ctx = ssl.create_default_context()
+            req = urllib.request.Request(self.base + path, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout,
+                                            context=AtomicDBClient._ctx if u.scheme == "https" else None) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        key = (u.scheme, u.hostname, u.port)
+        conns = self._tls.__dict__.setdefault("conns", {})
+        for fresh in (False, True):
+            conn = conns.get(key)
+            if conn is None or fresh:
+                if conn is not None:
+                    conn.close()
+                if u.scheme == "https":
+                    if AtomicDBClient._ctx is None:
+                        AtomicDBClient._ctx = ssl.create_default_context()
+                    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout,
+                                                       context=AtomicDBClient._ctx)
+                else:
+                    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+                conns[key] = conn
+            try:
+                conn.request(method, (u.path.rstrip("/") + path) or "/", body=body, headers=headers)
+                r = conn.getresponse()
+                raw = r.read()
+                if r.getheader("Connection", "").lower() == "close":
+                    conn.close()
+                    conns.pop(key, None)
+                return r.status, raw
+            except (http.client.HTTPException, OSError):
+                conn.close()
+                conns.pop(key, None)
+                if fresh:
+                    raise OSError("connection failed")
+                # a kept-alive connection the server had closed: try once more on a new one
+
+    def _call(self, path, params=None, data=None, timeout=45):
+        import urllib.parse
+        path = path + ("?" + urllib.parse.urlencode(params) if params else "")
         body = urllib.parse.urlencode(data).encode() if data is not None else None
         headers = {"User-Agent": "ProvariSolver (+https://github.com/HarrisonKeyser/provari-gui)",
                    "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         delay = 5.0
         for attempt in range(5):
             with self._lock:  # keep calls spaced out
@@ -1261,12 +1314,8 @@ class AtomicDBClient:
                 self._last[0] = time.time()
             self.calls += 1
             try:
-                req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    status, raw = r.status, r.read()
-            except urllib.error.HTTPError as e:
-                status, raw = e.code, e.read()
-            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                status, raw = self._send("POST" if body is not None else "GET", path, body, headers, timeout)
+            except (OSError, TimeoutError) as e:
                 if attempt == 4:
                     raise AtomicDBError(f"could not reach AtomicDB: {getattr(e, 'reason', e)}")
                 time.sleep(delay)
@@ -1435,7 +1484,7 @@ class ShareJob(threading.Thread):
 
     def __init__(self, out_q, client, proof_path, pgn_path, reach=12, max_waiting=100, poll=60,
                  dry_run=False, mode="top"):
-        super().__init__(daemon=True)
+        super().__init__(daemon=True, name=("preview " if dry_run else "share ") + os.path.basename(proof_path))
         self.q, self.client = out_q, client
         self.proof_path, self.pgn_path = proof_path, pgn_path
         self.reach, self.max_waiting, self.poll, self.dry_run = reach, max_waiting, poll, dry_run
@@ -4572,8 +4621,13 @@ class App:
             self._share_log("Stopped: " + m["error"], proof)
         if phase in ("done", "previewed", "stopped", "error"):
             self.root.after(200, lambda: (self._share_awake(), self._share_refresh_list(), self._share_buttons()))
-        elif phase or "progress" in m:
-            self._share_refresh_list()
+        elif (phase or "progress" in m) and not getattr(self, "_share_list_due", False):
+            self._share_list_due = True
+
+            def later():
+                self._share_list_due = False
+                self._share_refresh_list()
+            self.root.after(1000, later)
 
     def on_close(self):
         sharing = self._share_running()
@@ -4602,7 +4656,99 @@ class App:
         self.root.destroy()
 
 
+class LagWatch(threading.Thread):
+    """Keeps a note of what the app is busy with, and of what the window was doing whenever it
+    stopped responding for a moment, in cache/responsiveness.txt - so a slow-down can be tracked down."""
+
+    IDLE = {"sleep", "wait", "get", "select", "recv_into", "readinto", "_wait_for_tstate_lock", "accept",
+            "poll", "read", "readline", "_readline", "acquire", "join", "communicate", "mainloop"}
+
+    def __init__(self):
+        super().__init__(daemon=True, name="lagwatch")
+        self.last = time.monotonic()
+        self.busy, self.stalls = {}, {}
+        self.samples = self.stall_samples = 0
+        self.worst = 0.0
+        self.started = time.time()
+        self.path = os.path.join(CACHE_DIR, "responsiveness.txt")
+
+    def tick(self):
+        self.last = time.monotonic()
+
+    @staticmethod
+    def _stack(frame, depth=4):
+        out = []
+        while frame is not None and len(out) < depth:
+            c = frame.f_code
+            out.append(f"{c.co_name}:{frame.f_lineno}" + ("" if c.co_filename == __file__ else
+                                                          f" ({os.path.basename(c.co_filename)})"))
+            frame = frame.f_back
+        return " < ".join(out)
+
+    @staticmethod
+    def _waiting(frame):
+        """A thread whose current line just sleeps or waits (in C, with no Python frame of its own)."""
+        import linecache
+        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+        return any(w in line for w in ("sleep(", ".wait(", "with self._lock", ".acquire(", "q.get("))
+
+    def run(self):
+        main_id = threading.main_thread().ident
+        next_write = time.time() + 30
+        while True:
+            time.sleep(0.05)
+            names = {t.ident: t.name for t in threading.enumerate()}
+            lag = time.monotonic() - self.last
+            self.samples += 1
+            for ident, frame in sys._current_frames().items():
+                if ident == self.ident or frame is None:
+                    continue
+                name = names.get(ident, "?")
+                if name.startswith("Thread"):
+                    name = "other background work"
+                if ident == main_id:
+                    name = "window"
+                    if lag > 0.3:
+                        self.stall_samples += 1
+                        self.worst = max(self.worst, lag)
+                        k = self._stack(frame, 6)
+                        self.stalls[k] = self.stalls.get(k, 0) + 1
+                        continue
+                if frame.f_code.co_name in self.IDLE or self._waiting(frame):
+                    continue
+                d = self.busy.setdefault(name, {})
+                k = self._stack(frame)
+                d[k] = d.get(k, 0) + 1
+            if time.time() >= next_write:
+                next_write = time.time() + 30
+                self.write()
+
+    def write(self):
+        mins = (time.time() - self.started) / 60
+        lines = [f"Provari Solver responsiveness, {time.strftime('%Y-%m-%d %H:%M:%S')}, over the last {mins:.0f} min",
+                 f"window not responding: {self.stall_samples * 0.05:.1f} s in all, longest {self.worst:.1f} s", ""]
+        if self.stalls:
+            lines.append("what the window was doing while it didn't respond:")
+            for k, n in sorted(self.stalls.items(), key=lambda x: -x[1])[:15]:
+                lines.append(f"  {n * 0.05:6.1f} s  {k}")
+            lines.append("")
+        for name, d in sorted(self.busy.items()):
+            tot = sum(d.values())
+            lines.append(f"{name}: busy {tot * 0.05:.1f} s")
+            for k, n in sorted(d.items(), key=lambda x: -x[1])[:10]:
+                lines.append(f"  {n * 0.05:6.1f} s  {k}")
+            lines.append("")
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError:
+            pass
+
+
 def main():
+    # background threads (shares, proof reading) give the window its turn sooner
+    sys.setswitchinterval(0.001)
     if IS_WIN:
         try:
             import ctypes
@@ -4617,6 +4763,13 @@ def main():
     root = tk.Tk()
     root.minsize(1000, 660)
     App(root)
+    watch = LagWatch()
+    watch.start()
+
+    def tick():
+        watch.tick()
+        root.after(100, tick)
+    tick()
     root.mainloop()
 
 
