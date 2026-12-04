@@ -1790,6 +1790,8 @@ class AtomicDBPartner:
         self.sent = self.errors = 0
         self.searched = set()          # stuck positions AtomicDB had already searched or solved
         self.opened = set()            # defender positions on the line whose replies were sent
+        self.replies = {}              # replies waiting for their own lookup: key -> fen
+        self.raised = set()            # requests AtomicDB raised above 128M (asked for before)
         self.problem = ""
         threading.Thread(target=self._work, daemon=True).start()
 
@@ -1800,25 +1802,40 @@ class AtomicDBPartner:
         the deep end of the line first, where the positions are small enough for AtomicDB's workers
         to finish - the ones provari stays stuck on are usually too big for them as well."""
         with self.lock:
+            # replies found earlier, once their own lookup has come back (see below)
+            for ck, cf in list(self.replies.items()):
+                if self._consider(ck, cf):
+                    del self.replies[ck]
             for f in fens:  # the root first, the deep end last: sent first (`_loop` takes the newest)
                 k = pos_key(f)
-                if k == self.root_key:
-                    continue
-                info = self.live.info.get(k)
-                if info is None:
+                if k == self.root_key or not self._consider(k, f):
                     continue  # not looked up yet: on a later line
-                if info["status"] in ADB_WIN:
-                    continue
-                if info["analysed"]:
-                    self.searched.add(k)
-                elif k not in self.requested and k not in self.pending:
-                    self._want(k, f)
-                if k not in self.opened and chess.variant.AtomicBoard(f).turn != self.attacker_white:
+                info = self.live.info[k]
+                if info["status"] not in ADB_WIN and k not in self.opened and \
+                        chess.variant.AtomicBoard(f).turn != self.attacker_white:
+                    # A reply its parent's move list shows unexplored may still have been searched on
+                    # its own (asked for directly): it is looked up itself before it can be sent.
                     self.opened.add(k)
-                    for cf in info.get("fresh") or []:
+                    fresh = info.get("fresh") or []
+                    self.live.offer(fresh)
+                    for cf in fresh:
                         ck = pos_key(cf)
                         if ck not in self.requested and ck not in self.pending:
-                            self._want(ck, cf)
+                            self.replies[ck] = cf
+
+    def _consider(self, k, f):
+        """Send a position if AtomicDB's own row for it shows no search and no verdict: True once
+        decided, False while it hasn't been looked up yet."""
+        info = self.live.info.get(k)
+        if info is None:
+            return False
+        if info["status"] in ADB_WIN:
+            return True
+        if info["analysed"]:
+            self.searched.add(k)
+        elif k not in self.requested and k not in self.pending:
+            self._want(k, f)
+        return True
 
     def _want(self, k, f):
         self.requested[k] = {"fen": f, "t": None, "done": False}
@@ -1872,10 +1889,18 @@ class AtomicDBPartner:
                 continue
             next_poll = time.time() + self.POLL
             try:
-                self.pending = set(self.client.my_queue())
+                tasks = self.client.my_queue()
+                self.pending = set(tasks)
             except AtomicDBError as e:
                 self.problem = str(e)
                 continue
+            for k, task in tasks.items():
+                r = self.requested.get(k)
+                if r and r["t"] and k not in self.raised and \
+                        (task.get("budget_nodes") or 0) > ShareJob.NODES_PER_REQUEST * 1.1:
+                    self.raised.add(k)
+                    self.problem = (f"AtomicDB raised a request to {(task.get('budget_nodes') or 0) / 1e6:,.0f}M "
+                                    f"nodes, as the position had been asked for before: {r['fen']}")
             for k, r in list(self.requested.items()):
                 if r["t"] and not r["done"] and k not in self.pending and time.time() - r["t"] > 30:
                     r["done"] = True
