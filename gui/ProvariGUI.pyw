@@ -2474,28 +2474,16 @@ class App:
         tab_a = self.tab_adb = ttk.Frame(nb, padding=10)
         nb.add(tab_a, text="  AtomicDB  ")
         tab_a.columnconfigure(0, weight=1)
-        tab_a.rowconfigure(5, weight=1)
-        acc = ttk.Frame(tab_a)
-        acc.grid(row=0, column=0, sticky="ew")
-        acc.columnconfigure(1, weight=1)
-        ttk.Label(acc, text="Account", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(acc, textvariable=self.v_adb_account, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
-        self.btn_signin = ttk.Button(acc, text="Sign in...", command=self.adb_sign_in_dialog)
-        self.btn_signin.grid(row=0, column=2, sticky="e")
-
+        tab_a.rowconfigure(2, weight=1)
+        # compact: the buttons sit at the top of the tab, so they stay visible however short the tab gets;
+        # the account and the share options fold away under Options, and the log shrinks first
         sh = ttk.Frame(tab_a)
-        sh.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        sh.grid(row=0, column=0, sticky="ew")
         sh.columnconfigure(1, weight=1)
         ttk.Label(sh, text="Sharing", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(sh, textvariable=self.v_share_title, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
-        self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
-        self.share_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 2))
-        ttk.Label(sh, textvariable=self.v_share_counts, style="Stat.TLabel").grid(row=2, column=0, columnspan=2, sticky="w")
-        ttk.Label(sh, textvariable=self.v_share_phase, style="Stat.TLabel", font=(MONO_FONT, 9)).grid(
-            row=3, column=0, columnspan=2, sticky="w")
-
-        bt = ttk.Frame(tab_a)
-        bt.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        bt = ttk.Frame(sh)
+        bt.grid(row=0, column=2, sticky="e")
         self.btn_share_preview = ttk.Button(bt, text="Preview", command=lambda: self.share_start(preview=True))
         self.btn_share_preview.pack(side="left")
         Tooltip(self.btn_share_preview, "Look the proof up in AtomicDB and show what sharing would queue.\n"
@@ -2505,13 +2493,36 @@ class App:
         self.btn_share_start.pack(side="left", padx=6)
         self.btn_share_pause = ttk.Button(bt, text="⏸  Pause", command=self.share_pause)
         self.btn_share_pause.pack(side="left")
-        self.btn_share_withdraw = ttk.Button(bt, text="Withdraw waiting requests", command=self.share_withdraw)
+        self.btn_share_withdraw = ttk.Button(bt, text="Withdraw waiting", command=self.share_withdraw)
         self.btn_share_withdraw.pack(side="left", padx=6)
         Tooltip(self.btn_share_withdraw, "Cancel this share's requests that AtomicDB hasn't started yet.")
-        ttk.Button(bt, text="Use the current proof", command=self.share_use_current).pack(side="right")
+        self.v_adb_opts = tk.BooleanVar(value=False)
+        ob = ttk.Checkbutton(bt, text="⚙  Options", variable=self.v_adb_opts, style="Toggle.TButton",
+                             command=self._share_opts_toggled)
+        ob.pack(side="left")
+        Tooltip(ob, "Your AtomicDB account, which proof to share, top-down or bottom-up,\n"
+                    "and how much to queue at once.")
+        self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
+        self.share_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 2))
+        ttk.Label(sh, textvariable=self.v_share_counts, style="Stat.TLabel").grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(sh, textvariable=self.v_share_phase, style="Stat.TLabel", font=(MONO_FONT, 9)).grid(
+            row=3, column=0, columnspan=3, sticky="w")
 
-        md = ttk.Frame(tab_a)
-        md.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        opts = self.share_opts = ttk.Frame(tab_a)
+        opts.columnconfigure(0, weight=1)
+        acc = ttk.Frame(opts)
+        acc.grid(row=0, column=0, sticky="ew", pady=(8, 0))
+        acc.columnconfigure(1, weight=1)
+        ttk.Label(acc, text="Account").grid(row=0, column=0, sticky="w")
+        acc_lbl = ttk.Label(acc, textvariable=self.v_adb_account, style="Stat.TLabel")
+        acc_lbl.grid(row=0, column=1, sticky="w", padx=8)
+        Tooltip(acc_lbl, "Sign in to AtomicDB so the requests you send count for your account.")
+        self.btn_signin = ttk.Button(acc, text="Sign in...", command=self.adb_sign_in_dialog)
+        self.btn_signin.grid(row=0, column=2, sticky="e")
+        ttk.Button(acc, text="Use the current proof", command=self.share_use_current).grid(
+            row=0, column=3, sticky="e", padx=(6, 0))
+        md = ttk.Frame(opts)
+        md.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         ttk.Label(md, text="How to share").pack(side="left", padx=(0, 8))
         for value, label, tip in (
                 ("top", "Top-down (lighter on AtomicDB)",
@@ -2525,8 +2536,8 @@ class App:
                                  command=self._share_mode_changed)
             rb.pack(side="left", padx=(0, 12))
             Tooltip(rb, tip)
-        st = ttk.Frame(tab_a)
-        st.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        st = ttk.Frame(opts)
+        st.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         for i, (label, var, lo, hi, tip) in enumerate((
                 ("Bottom-up starts at mate in", self.v_adb_reach, 2, 30,
                  "AtomicDB's workers usually find wins up to about mate in 10-20 on their own.\n"
@@ -2544,7 +2555,13 @@ class App:
             if i == 0:
                 self.sp_adb_reach = sp
         box, self.share_log = self._text_box(tab_a, 3)
-        box.grid(row=5, column=0, sticky="nsew", pady=(10, 0))
+        box.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+
+    def _share_opts_toggled(self):
+        if self.v_adb_opts.get():
+            self.share_opts.grid(row=1, column=0, sticky="ew")
+        else:
+            self.share_opts.grid_remove()
 
     def _field(self, parent, row, col, label, var, width, step, tip, last=False):
         pady = (8, 0)
@@ -3965,7 +3982,7 @@ class App:
             self.v_adb_account.set(f"Signed in as {self.adb_user}" + ("  (remembered)" if self.adb_remembered else ""))
             self.btn_signin.configure(text="Sign out", command=self.adb_sign_out)
         else:
-            self.v_adb_account.set("Not signed in - sign in so your requests count for your account.")
+            self.v_adb_account.set("Not signed in - Start sharing will ask you to sign in.")
             self.btn_signin.configure(text="Sign in...", command=self.adb_sign_in_dialog)
 
     def adb_sign_out(self):
@@ -4198,7 +4215,8 @@ class App:
         other = "bottom" if mode == "top" else "top"
         if messagebox.askyesno(APP_NAME, self._estimate_text(est, mode) + "\n\nFor comparison - "
                                + self._estimate_text(est, other) + "\n\nStart sharing "
-                               + ("top-down" if mode == "top" else "bottom-up") + " now?"):
+                               + ("top-down" if mode == "top" else "bottom-up") + " now?\n\n"
+                               "(Press No and open ⚙ Options to switch.)"):
             self._confirmed_for = (self.share_proof, mode, self._share_estimate[1])
             self.share_start(preview=False)
 
