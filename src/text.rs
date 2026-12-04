@@ -344,7 +344,9 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
         }
         let line = plies(root, attacker, list("line"), &[]);
         if !line.is_empty() {
-            let end = if result["line_tablebase"] == true {
+            let end = if result["line_outside"] == true {
+                " (outside verdict)"
+            } else if result["line_tablebase"] == true {
                 " (tablebase win)"
             } else {
                 ""

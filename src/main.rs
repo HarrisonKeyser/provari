@@ -1012,13 +1012,15 @@ fn run(
             }
             // For people: a longest line, and whether lines may end at
             // tablebase wins, which makes the length a bound.
-            if let Some((line, at_table)) = written.longest {
+            if let Some((line, at_table, at_outside)) = written.longest {
                 let line: Vec<String> = line
                     .into_iter()
                     .map(|m| UciMove::from_standard(m).to_string())
                     .collect();
                 result["line"] = json!(line);
-                if at_table {
+                if at_outside {
+                    result["line_outside"] = json!(true);
+                } else if at_table {
                     result["line_tablebase"] = json!(true);
                 }
                 if written.tablebases {
@@ -1059,7 +1061,7 @@ struct Written {
     field: &'static str,
     count: usize,
     tablebases: bool,
-    longest: Option<(Vec<shakmaty::Move>, bool)>,
+    longest: Option<(Vec<shakmaty::Move>, bool, bool)>,
 }
 
 /// Whether a proof was written again and came out longer than the search's
@@ -1108,10 +1110,15 @@ fn write_proof(
         let longest = match longest {
             true => {
                 let (_, _, moves, leaves) = format::strategy_leaves(&header, &indices, tablebase)?;
-                Some(
-                    lines::Proof::with_leaves(attacker, moves, leaves)
-                        .longest_line(root, tablebase)?,
-                )
+                let (line, ends) = lines::Proof::with_leaves(attacker, moves, leaves.clone())
+                    .longest_line(root, tablebase)?;
+                // Where the line ends at an outside verdict rather than the tables.
+                let mut end = root.clone();
+                for &m in &line {
+                    end.play_unchecked(m);
+                }
+                let outside = ends && leaves.outside.contains_key(&search::hash(&end));
+                Some((line, ends, outside))
             }
             false => None,
         };
@@ -1180,7 +1187,11 @@ fn write_proof(
         fs::rename(partial, path).map_err(error)?;
     }
     let longest = match longest {
-        true => Some(lines::Proof::new(attacker, strategy).longest_line(root, tablebase)?),
+        true => {
+            let (line, ends) =
+                lines::Proof::new(attacker, strategy).longest_line(root, tablebase)?;
+            Some((line, ends, false))
+        }
         false => None,
     };
     Ok(Written {
