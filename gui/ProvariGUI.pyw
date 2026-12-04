@@ -1658,6 +1658,11 @@ class ShareJob(threading.Thread):
             self.splits_now += 1
         # look below: the row's move list says which of the proof's moves are already solved
         moves = {m.get("uci"): m for m in (row or {}).get("moves") or []}
+        if k in self.split and row:
+            # AtomicDB analysed this position and still left some defences open. The ones the proof
+            # leaves out (they lose at once) have to be solved too before it can close the position,
+            # so queue them now rather than after everything else below has been solved.
+            self._queue_missing(node, row, moves)
         results = []
         for c in node.children:
             m = moves.get(c.move.uci())
