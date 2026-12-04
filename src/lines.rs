@@ -11,7 +11,7 @@ use shakmaty::{
 
 use crate::search;
 use crate::tablebase::{Tablebase, Verdict};
-use crate::walk;
+use crate::walk::{self, Ending, Leaves};
 
 /// A proof's lines from the position after `played` (SAN or UCI, move
 /// numbers allowed), as JSON: against the proof's moves for `attacker`, the
@@ -19,16 +19,18 @@ use crate::walk;
 /// each defence with the attacker moves it lasts, longest first, and a
 /// longest line. With `pgn`, the proof's tree from there too, as PGN, ending
 /// its lines where the proof wins within `until` attacker moves.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     root: Atomic,
     attacker: Color,
     moves: walk::Moves,
+    leaves: Leaves,
     tablebase: Option<&Tablebase>,
     played: &str,
     pgn: bool,
     until: Option<u32>,
 ) -> Result<(Value, Option<String>), String> {
-    let mut proof = Proof::new(attacker, moves);
+    let mut proof = Proof::with_leaves(attacker, moves, leaves);
     let mut quiet = |_| {};
     let mut lines = Lines {
         proof: &mut proof,
@@ -56,10 +58,13 @@ pub fn show(
             .and_then(|san| san.to_move(&pos).ok())
             .or_else(|| text.parse::<UciMove>().ok()?.to_move(&pos).ok())
             .ok_or(format!("{token} is not a legal move here"))?;
-        let ends = "the proof ends here, at a tablebase win";
+        let ends = format!(
+            "the proof ends here, {}",
+            lines.proof.end_words(&pos, tablebase)
+        );
         if pos.turn() == attacker {
             match lines.proof_move(&pos)? {
-                None => return Err(ends.into()),
+                None => return Err(ends),
                 Some(proved) if proved != m => {
                     return Err(format!(
                         "the proof plays {} here, not {token}",
@@ -68,8 +73,8 @@ pub fn show(
                 }
                 Some(_) => {}
             }
-        } else if lines.probe(&pos) == Some(Verdict::Loss) {
-            return Err(ends.into());
+        } else if lines.probe(&pos) == Some(Verdict::Loss) || lines.proof.settled_defender(&pos) {
+            return Err(ends);
         }
         pos.play_unchecked(m);
     }
@@ -81,8 +86,8 @@ pub fn show(
     let mut after = pos.clone();
     if pos.turn() == attacker {
         let Some(m) = lines.proof_move(&pos)? else {
-            result["moves"] = json!(0);
-            result["line"] = json!("(tablebase win)");
+            result["moves"] = json!(lines.proof.value(&pos, tablebase).unwrap_or(0));
+            result["line"] = json!(format!("({})", lines.proof.end_words(&pos, tablebase)));
             return Ok((result, None));
         };
         result["move"] = json!(SanPlus::from_move(pos.clone(), m).to_string());
@@ -107,7 +112,7 @@ pub fn show(
         line.push(play(&mut here, m, i == 0));
     }
     if at_table {
-        line.push("(tablebase win)".to_owned());
+        line.push(format!("({})", lines.proof.end_words(&here, tablebase)));
     }
     result["line"] = json!(line.join(" "));
     let mut text = None;
@@ -129,11 +134,80 @@ pub struct Proof {
 
 impl Proof {
     pub fn new(attacker: Color, moves: walk::Moves) -> Proof {
+        Proof::with_leaves(attacker, moves, Leaves::default())
+    }
+
+    /// A proof whose lines may end at outside verdicts, or, partial, open.
+    pub fn with_leaves(attacker: Color, moves: walk::Moves, leaves: Leaves) -> Proof {
+        let mut walk = walk::Walk::measures_only();
+        walk.leaves = leaves;
         Proof {
             attacker,
             moves,
-            walk: walk::Walk::measures_only(),
+            walk,
         }
+    }
+
+    /// How a line ends where the proof plays on no further, in words.
+    pub fn end_words(&self, pos: &Atomic, tablebase: Option<&Tablebase>) -> String {
+        match self.walk.leaves.ending(search::hash(pos)) {
+            _ if probe(tablebase, pos).is_some_and(|v| v != Verdict::Other) => {
+                "at a tablebase win".into()
+            }
+            Some(Ending::Outside(0)) => "at a position an outside verdict wins".into(),
+            Some(Ending::Outside(moves)) => {
+                format!("at a position an outside verdict wins in {moves}")
+            }
+            Some(Ending::Open) => "at a position the partial proof leaves open".into(),
+            None => "at a tablebase win".into(),
+        }
+    }
+
+    /// The PGN comment for a line that ends where the proof plays on no
+    /// further.
+    fn end_comment(&self, pos: &Atomic, tablebase: Option<&Tablebase>) -> String {
+        match self.walk.leaves.ending(search::hash(pos)) {
+            _ if probe(tablebase, pos).is_some_and(|v| v != Verdict::Other) => {
+                "{tablebase win}".into()
+            }
+            Some(Ending::Outside(0)) => "{outside verdict: won}".into(),
+            Some(Ending::Outside(moves)) => format!("{{outside verdict: mate in {moves}}}"),
+            Some(Ending::Open) => "{open}".into(),
+            None => "{tablebase win}".into(),
+        }
+    }
+
+    /// The comment on how many attacker moves a defence lasts, from the
+    /// position it reaches: a lower bound where a line below ends open.
+    fn lasts_comment(
+        &mut self,
+        next: &Atomic,
+        length: u32,
+        tablebase: Option<&Tablebase>,
+    ) -> String {
+        let here = search::hash(next);
+        if self.walk.leaves.ending(here) == Some(Ending::Open)
+            && self.moves.get(&here).is_none_or(Option::is_none)
+        {
+            // The line's own end says so.
+            return String::new();
+        }
+        let open = self.open(next)
+            && walk::measure(next, self.attacker, &self.moves, tablebase, &mut self.walk)
+                .is_ok_and(|measure| measure.open);
+        if open {
+            format!("{{open, at least {length}}}")
+        } else {
+            format!("{{mate in {length}}}")
+        }
+    }
+
+    /// Whether an outside verdict settles a defender position.
+    fn settled_defender(&self, pos: &Atomic) -> bool {
+        matches!(
+            self.walk.leaves.ending(search::hash(pos)),
+            Some(Ending::Outside(_))
+        )
     }
 
     pub fn attacker(&self) -> Color {
@@ -162,7 +236,13 @@ impl Proof {
         if let Some(m) = walk::winning_capture(pos, self.attacker) {
             return Ok(Some(m));
         }
-        self.moves.get(&search::hash(pos)).copied().ok_or_else(|| {
+        let here = search::hash(pos);
+        if self.moves.get(&here).is_none_or(Option::is_none)
+            && self.walk.leaves.ending(here).is_some()
+        {
+            return Ok(None);
+        }
+        self.moves.get(&here).copied().ok_or_else(|| {
             format!(
                 "the proof has no move for {}",
                 Fen::from_position(pos, EnPassantMode::Legal)
@@ -178,7 +258,10 @@ impl Proof {
         after: &Atomic,
         tablebase: Option<&Tablebase>,
     ) -> Result<Vec<(u32, Move)>, String> {
-        if !self.open(after) || probe(tablebase, after) == Some(Verdict::Loss) {
+        if !self.open(after)
+            || probe(tablebase, after) == Some(Verdict::Loss)
+            || self.settled_defender(after)
+        {
             return Ok(Vec::new());
         }
         let mut replies = Vec::new();
@@ -371,7 +454,8 @@ impl Lines<'_> {
         while self.open(&pos) {
             if pos.turn() == self.proof.attacker {
                 let Some(m) = self.proof_move(&pos)? else {
-                    self.write(tokens, "{tablebase win}".to_owned());
+                    let comment = self.proof.end_comment(&pos, self.tablebase);
+                    self.write(tokens, comment);
                     break;
                 };
                 self.write(tokens, play(&mut pos, m, numbered));
@@ -380,7 +464,8 @@ impl Lines<'_> {
             }
             let replies = self.replies(&pos)?;
             let Some(&(lasts, main)) = replies.first() else {
-                self.write(tokens, "{tablebase win}".to_owned());
+                let comment = self.proof.end_comment(&pos, self.tablebase);
+                self.write(tokens, comment);
                 break;
             };
             let mut others = Vec::new();
@@ -397,13 +482,22 @@ impl Lines<'_> {
             let before = pos.clone();
             self.write(tokens, play(&mut pos, main, numbered));
             if !others.is_empty() || ends {
-                self.write(tokens, format!("{{mate in {lasts}}}"));
+                let comment = self.proof.lasts_comment(&pos, lasts, self.tablebase);
+                if !comment.is_empty() {
+                    self.write(tokens, comment);
+                }
             }
             for &(length, reply) in &others {
                 let mut next = before.clone();
                 tokens.push("(".to_owned());
                 self.write(tokens, play(&mut next, reply, true));
-                self.write(tokens, format!("{{mate in {length}}}"));
+                let comment = self.proof.lasts_comment(&next, length, self.tablebase);
+                if comment.is_empty() {
+                    self.write(tokens, "{open}".to_owned());
+                    tokens.push(")".to_owned());
+                    continue;
+                }
+                self.write(tokens, comment);
                 if !short(length) {
                     self.pgn(next, tokens, false)?;
                 }
@@ -475,8 +569,17 @@ mod tests {
         let (header, indices) = decode(&bytes).unwrap().unwrap();
         let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
         let mut proof = Proof::new(attacker, moves.clone());
-        let (shown, pgn) =
-            super::show(root.clone(), attacker, moves, None, "", true, None).unwrap();
+        let (shown, pgn) = super::show(
+            root.clone(),
+            attacker,
+            moves,
+            Default::default(),
+            None,
+            "",
+            true,
+            None,
+        )
+        .unwrap();
         let mut reports = 0;
         assert_eq!(
             proof.pgn(&root, None, &mut |_| reports += 1).unwrap(),
@@ -520,8 +623,17 @@ mod tests {
         let (_, bytes) = small_defended();
         let (header, indices) = decode(&bytes).unwrap().unwrap();
         let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
-        let (shown, pgn) =
-            super::show(root.clone(), attacker, moves.clone(), None, "", true, None).unwrap();
+        let (shown, pgn) = super::show(
+            root.clone(),
+            attacker,
+            moves.clone(),
+            Default::default(),
+            None,
+            "",
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             (shown["moves"].as_u64(), shown.get("move")),
             (Some(3), None)

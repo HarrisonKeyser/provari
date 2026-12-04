@@ -67,7 +67,10 @@ const FIELDS: [&str; 6] = [
 /// What a proof may ask of the checker: the file's size, the header's, and
 /// the attacker moves along a line.
 const MOST_BYTES: u64 = 1 << 30;
-const MOST_HEADER: usize = 4096;
+const MOST_HEADER: usize = 64 << 20;
+/// The number a partial proof writes for an attacker position it leaves
+/// open: above every move's, as no position has 16,383 legal moves.
+const OPEN: u32 = (1 << 14) - 1;
 const MOST_DEPTH: usize = 10_000;
 /// The positions a check may walk, and the moves a compact proof may write,
 /// unless `--memory` sets them: some 10 GB at the walk's peak.
@@ -92,6 +95,9 @@ struct Limits {
     /// The positions a proof's walk may meet, and the moves a compact proof
     /// may write.
     places: usize,
+    /// Whether a proof may rest on outside verdicts (`--outside`): it is then
+    /// valid if the positions they settle are won, as its line says.
+    outside: bool,
 }
 
 impl Default for Limits {
@@ -100,6 +106,7 @@ impl Default for Limits {
             seconds: None,
             compact_only: false,
             places: MOST_PLACES,
+            outside: false,
         }
     }
 }
@@ -157,6 +164,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
                 _ => return Err("--memory takes a number of MB from 1".into()),
             },
             "--compact-only" => limits.compact_only = true,
+            "--outside" => limits.outside = true,
             unknown if unknown.starts_with("--") => {
                 return Err(format!("unknown option {unknown}: see provari --help"));
             }
@@ -166,7 +174,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     if proofs.is_empty() {
         return Err(
             "usage: provari check PROOF... [--tablebases DIR] [--workers N] \
-                    [--seconds S] [--memory MB] [--compact-only]"
+                    [--seconds S] [--memory MB] [--compact-only] [--outside]"
                 .into(),
         );
     }
@@ -244,20 +252,27 @@ pub fn check_proof(name: &str, bytes: &[u8], tablebase: Option<&Tablebase<Atomic
 }
 
 /// What a valid proof shows: the attacker positions it proves, its length,
-/// and the 50-move counter up to which its root may go.
-type Shown = (usize, Value, u32);
+/// the 50-move counter up to which its root may go, and the outside verdicts
+/// it rests on.
+type Shown = (usize, Value, u32, usize);
 
 /// A proof's JSON line: `valid` true with what it proves, or false with
 /// why, or null where it could not be checked.
 fn verdict(name: &str, result: Result<Shown, String>) -> Value {
     match result {
-        Ok((won, moves, counter)) => json!({
-            "proof": name,
-            "valid": true,
-            "won_positions": won,
-            "moves": moves,
-            "highest_counter": counter,
-        }),
+        Ok((won, moves, counter, outside)) => {
+            let mut line = json!({
+                "proof": name,
+                "valid": true,
+                "won_positions": won,
+                "moves": moves,
+                "highest_counter": counter,
+            });
+            if outside > 0 {
+                line["outside"] = json!(outside);
+            }
+            line
+        }
         Err(error) => {
             let unchecked = error.starts_with("cannot check");
             json!({
@@ -292,7 +307,14 @@ fn check_bytes(
 ) -> Result<Shown, String> {
     let deadline = limits.deadline();
     if let Some((header, body)) = compact_header(bytes) {
-        return check_compact(&header, body, tablebase, deadline, limits.places);
+        return check_compact(
+            &header,
+            body,
+            tablebase,
+            deadline,
+            limits.places,
+            limits.outside,
+        );
     }
     if limits.compact_only {
         return Err("not in the compact format".into());
@@ -322,12 +344,19 @@ fn check_compact(
     tables: Option<&Tablebase<Atomic>>,
     deadline: Option<Instant>,
     most: usize,
+    accept_outside: bool,
 ) -> Result<Shown, String> {
     let fields = header.as_object().ok_or("a bad header")?;
-    let named = usize::from(fields.contains_key("attacker"));
-    if fields.len() != FIELDS.len() + named || !FIELDS.iter().all(|key| fields.contains_key(*key)) {
+    let optional = ["attacker", "outside", "open"]
+        .iter()
+        .filter(|key| fields.contains_key(**key))
+        .count();
+    if fields.len() != FIELDS.len() + optional
+        || !FIELDS.iter().all(|key| fields.contains_key(*key))
+    {
         return Err(format!(
-            "the header's fields must be {}, and attacker where the side to move is not",
+            "the header's fields must be {}, and attacker where the side to move is not, \
+             outside where outside verdicts settle positions, open in a partial proof",
             FIELDS.join(", ")
         ));
     }
@@ -370,9 +399,43 @@ fn check_compact(
                 ))?,
         ),
     };
+    let mut outside = HashMap::new();
+    if let Some(list) = fields.get("outside") {
+        let list = list.as_array().ok_or("a bad outside list in the header")?;
+        if list.is_empty() {
+            return Err("an empty outside list in the header".into());
+        }
+        for entry in list {
+            let (Some(fen), Some(moves)) = (entry[0].as_str(), entry[1].as_u64()) else {
+                return Err(format!("a bad outside verdict in the header: {entry}"));
+            };
+            let length =
+                u32::try_from(moves).map_err(|_| format!("a bad outside verdict: {entry}"))?;
+            if outside.insert(place(&parse(fen)?), length).is_some() {
+                return Err(format!("an outside verdict listed twice: {fen}"));
+            }
+        }
+    }
+    if !outside.is_empty() && !accept_outside {
+        return Err(format!(
+            "cannot check: the proof rests on {} outside verdicts; with --outside, \
+             the check takes them as won",
+            outside.len()
+        ));
+    }
+    let open = match fields.get("open") {
+        None => 0,
+        Some(open) => match open.as_u64() {
+            Some(open) if open > 0 => open,
+            _ => return Err("a bad open count in the header".into()),
+        },
+    };
     let moves = read_moves(body, positions)?;
     let mut walker = Walker {
         attacker,
+        outside_root: place(&root),
+        outside,
+        open: 0,
         tablebase,
         pieces: pieces as usize,
         moves: &moves,
@@ -399,7 +462,15 @@ fn check_compact(
     if u64::from(length) != claimed {
         return Err(format!("the proof takes {length} moves, not {claimed}"));
     }
-    Ok((walker.won, json!(length), counter))
+    if walker.open != open {
+        return Err(format!("{} positions are open, not {open}", walker.open));
+    }
+    if open > 0 {
+        return Err(format!(
+            "a partial proof: {open} positions are left open, and every other line holds"
+        ));
+    }
+    Ok((walker.won, json!(length), counter, walker.outside.len()))
 }
 
 /// The moves of a compact proof: one zstd frame holding exactly `positions`
@@ -512,7 +583,12 @@ fn check(
         checker.attacker_to_move(&root, id)?;
     }
     checker.check_repetitions()?;
-    Ok((checker.won.len(), header["moves"].clone(), root.halfmoves()))
+    Ok((
+        checker.won.len(),
+        header["moves"].clone(),
+        root.halfmoves(),
+        0,
+    ))
 }
 
 /// A position from its FEN, read as the prover reads one: as Lichess does,
@@ -794,6 +870,12 @@ enum State {
 /// which its proof holds.
 struct Walker<'a> {
     attacker: Color,
+    /// The positions outside verdicts settle, with the attacker moves each
+    /// counts, and the root's place, which none settles.
+    outside: HashMap<Place, u32>,
+    outside_root: Place,
+    /// The attacker positions a partial proof leaves open.
+    open: u64,
     /// The tables, where the header allows them, and the most pieces it does.
     tablebase: Option<&'a Tablebase<Atomic>>,
     pieces: usize,
@@ -818,6 +900,19 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    /// The attacker moves an outside verdict's win counts here, if one the
+    /// header lists settles this position, which the root never is.
+    fn outside_win(&self, pos: &Atomic) -> Option<u32> {
+        if self.outside.is_empty() {
+            return None;
+        }
+        let place = place(pos);
+        if place == self.outside_root {
+            return None;
+        }
+        self.outside.get(&place).copied()
+    }
+
     fn id(&mut self, pos: &Atomic) -> u32 {
         let place = place(pos);
         if let Some(&id) = self.ids.get(&place) {
@@ -941,9 +1036,15 @@ impl Walker<'_> {
                 "cannot check: a line longer than {MOST_DEPTH} attacker moves"
             ));
         }
+        let open = self.open;
         let (length, holds) = self.prove(pos, id, legal)?;
         self.depth -= 1;
         self.line.remove(&id);
+        // A position with an open line below it is not proven: met again, it
+        // is walked again.
+        if self.open > open {
+            return Ok((length, holds));
+        }
         self.won += 1;
         let proven = self.proven.entry(id).or_insert((counter, length, holds));
         if counter > proven.0 {
@@ -976,11 +1077,19 @@ impl Walker<'_> {
                 return Ok((length, through(next, holds)));
             }
         }
+        if let Some(length) = self.outside_win(pos) {
+            return Ok((length, LAST));
+        }
         let index = *self
             .moves
             .get(self.next)
-            .ok_or("the proof's moves run out")? as usize;
+            .ok_or("the proof's moves run out")?;
         self.next += 1;
+        if index == OPEN {
+            self.open += 1;
+            return Ok((0, LAST));
+        }
+        let index = index as usize;
         let Some((next, ..)) = moves.get(index) else {
             return Err(format!("move {index} of {} in {}", moves.len(), fen(pos)));
         };
@@ -1052,6 +1161,9 @@ impl Walker<'_> {
         if self.verdict(pos)? == Some(Wdl::Loss) {
             return Ok((0, 0));
         }
+        if let Some(length) = self.outside_win(pos) {
+            return Ok((length, LAST));
+        }
         if !self.line.insert(id) {
             return Err(format!("a line repeats {}", fen(pos)));
         }
@@ -1109,7 +1221,7 @@ mod tests {
 
     fn compact_verdict(bytes: &[u8]) -> Result<(usize, u64), String> {
         check_bytes(bytes, None, Limits::default())
-            .map(|(won, length, _)| (won, length.as_u64().unwrap()))
+            .map(|(won, length, ..)| (won, length.as_u64().unwrap()))
     }
 
     /// A compact proof's header and moves, to tamper with, and back.
@@ -1132,7 +1244,7 @@ mod tests {
         // The same proof in JSON lines.
         assert_eq!(
             check(crate::format::SMALL, None, None, super::MOST_PLACES)
-                .map(|(_, length, _)| length),
+                .map(|(_, length, ..)| length),
             Ok(json!(4))
         );
     }
@@ -1203,11 +1315,11 @@ mod tests {
             (crate::format::small_defended().1, 94),
             (assemble(&header, &[]), 97),
         ] {
-            let (won, length, counter) = shown(&bytes).unwrap();
+            let (won, length, counter, _) = shown(&bytes).unwrap();
             assert_eq!(counter, highest);
             assert_eq!(
                 shown(&at_counter(&bytes, highest)),
-                Ok((won, length, highest))
+                Ok((won, length, highest, 0))
             );
             let error = shown(&at_counter(&bytes, highest + 1)).unwrap_err();
             assert!(!error.starts_with("cannot check"), "{error}");
@@ -1215,7 +1327,7 @@ mod tests {
         for clock in [0, 97] {
             let text = proof(clock).join("\n");
             assert_eq!(
-                check(&text, None, None, super::MOST_PLACES).map(|(.., counter)| counter),
+                check(&text, None, None, super::MOST_PLACES).map(|(_, _, counter, _)| counter),
                 Ok(clock)
             );
         }

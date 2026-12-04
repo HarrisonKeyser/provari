@@ -15,8 +15,10 @@ use shakmaty::{CastlingSide, Color, EnPassantMode, Role, fen::Fen, variant::Atom
 
 use crate::board::{Move, Position};
 use crate::moves::{self, Mover};
+use crate::outside::{self, Outside};
 use crate::proofs::SHORT;
 use crate::tablebase::{Tablebase, Verdict};
+use crate::walk::Leaves;
 
 /// The format's version.
 const VERSION: u64 = 1;
@@ -26,7 +28,16 @@ const LEVEL: i32 = 19;
 /// The file extension of a proof in this format.
 pub const EXTENSION: &str = "pvr";
 
+/// The number written for an attacker position a partial proof leaves open:
+/// above every move's, as no position has 16,383 legal moves.
+pub const OPEN: u32 = (1 << 14) - 1;
+
+/// The most bytes a header may take: an outside verdict's FEN and moves take
+/// some 80, so this lets a header list hundreds of thousands.
+pub const MOST_HEADER: usize = 64 << 20;
+
 /// A compact proof's header.
+#[derive(Clone)]
 pub struct Header {
     pub root: String,
     /// The side the proof wins for, named only where it is not the side to
@@ -38,6 +49,11 @@ pub struct Header {
     pub moves: u32,
     /// The moves written.
     pub positions: u64,
+    /// The positions an outside verdict settles, as FENs with the attacker
+    /// moves each counts: the proof holds only if they are won.
+    pub outside: Vec<(String, u32)>,
+    /// The attacker positions a partial proof leaves open, 0 for a proof.
+    pub open: u64,
 }
 
 /// The move of every attacker position a proof proves, by hash, as
@@ -141,7 +157,30 @@ pub fn board_move(pos: &Position, m: &shakmaty::Move) -> Option<Move> {
 /// when reading. `choose` returns the index of the move in `moves`, the
 /// position's legal moves in the format's order.
 trait Chooser {
-    fn choose(&mut self, pos: &Position, moves: &[Move]) -> Result<usize, String>;
+    /// The move of an attacker position `depth` attacker moves below the
+    /// root, in `moves`, the position's legal moves in the format's order.
+    fn choose(&mut self, pos: &Position, moves: &[Move], depth: u32) -> Result<Choice, String>;
+
+    /// Where the moves written stand, to go back to (`back`).
+    fn mark(&self) -> usize {
+        0
+    }
+
+    /// Drops the moves written since `mark` and writes the position open.
+    fn back(&mut self, _mark: usize) {}
+}
+
+/// A chooser's answer for an attacker position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// The move at this index, which the position is proven by.
+    Proven(usize),
+    /// The move at this index, which a partial proof follows though the
+    /// position is not proven: should its lines fail, the walk writes the
+    /// position open instead (`Chooser::back`).
+    Tried(usize),
+    /// Left open, as a partial proof leaves a position.
+    Open,
 }
 
 /// What a walk keeps of a position it has proven: the highest counter yet,
@@ -157,6 +196,22 @@ struct Proven {
 struct Walk<'a, C> {
     attacker: Color,
     tablebase: Option<&'a Tablebase>,
+    /// The outside verdicts the walk may end lines at, and the root's hash,
+    /// which none settles.
+    outside: Option<&'a Outside>,
+    root: u64,
+    /// The outside verdicts the walk ended lines at, in the order met, as the
+    /// header lists them, and their positions' hashes with their moves.
+    used: Vec<(String, u32)>,
+    leaves: Leaves,
+    /// The attacker positions left open, and the attacker moves played along
+    /// the line being walked.
+    open: u64,
+    depth: u32,
+    /// While the walk tries lines a partial proof may leave open, what it
+    /// changes, so that it can go back (`attempt`).
+    undo: Vec<Undo>,
+    trying: usize,
     pieces: usize,
     chooser: C,
     /// Each position proven, by hash, at the highest counter yet.
@@ -176,7 +231,58 @@ struct Walk<'a, C> {
     line: HashSet<u64>,
 }
 
+/// What a walk changed while trying a line, to undo.
+enum Undo {
+    Proven(u64, Option<Proven>),
+    Strategy(u64),
+    Used(u64),
+}
+
 impl<C: Chooser> Walk<'_, C> {
+    /// An outside verdict's win for the attacker here, if one settles this
+    /// position: never the root's. Its moves, noted for the header.
+    fn outside_win(&mut self, pos: &Position) -> Option<u32> {
+        let hash = pos.hash();
+        if hash == self.root {
+            return None;
+        }
+        let moves = self.outside?.won(hash, self.attacker)?;
+        if self.leaves.outside.insert(hash, moves).is_none() {
+            self.used
+                .push((outside::listed_fen(&pos.to_atomic()), moves));
+            if self.trying > 0 {
+                self.undo.push(Undo::Used(hash));
+            }
+        }
+        Some(moves)
+    }
+
+    /// Undoes what the walk changed since `mark`, when the lines it tried
+    /// failed.
+    fn undo_to(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            match self.undo.pop().expect("above the mark") {
+                Undo::Proven(hash, before) => match before {
+                    Some(before) => {
+                        self.proven.insert(hash, before);
+                    }
+                    None => {
+                        self.proven.remove(&hash);
+                    }
+                },
+                Undo::Strategy(hash) => {
+                    if let Some(strategy) = &mut self.strategy {
+                        strategy.remove(&hash);
+                    }
+                }
+                Undo::Used(hash) => {
+                    self.leaves.outside.remove(&hash);
+                    self.used.pop();
+                }
+            }
+        }
+    }
+
     /// The tablebase verdict for the side to move, where the proof allows
     /// one: at most its pieces, the counter at 0, no castling rights.
     fn verdict(&self, pos: &Position) -> Result<Option<Verdict>, String> {
@@ -218,10 +324,30 @@ impl<C: Chooser> Walk<'_, C> {
         if !self.line.insert(hash) {
             return Err(format!("a line repeats {}", fen(pos)));
         }
-        let (length, m, written) = self.prove(pos, legal)?;
+        let open = self.open;
+        let proved = self.prove(pos, legal);
         self.line.remove(&hash);
+        let (length, m, written) = proved?;
+        // A position with an open line below it is not proven: met again,
+        // it is walked again. Its move still shows its lines.
+        if self.open > open {
+            if let Some(strategy) = &mut self.strategy
+                && let Some(m) = m
+                && strategy.insert(hash, Some(pos.to_shakmaty(m))).is_none()
+                && self.trying > 0
+            {
+                self.undo.push(Undo::Strategy(hash));
+            }
+            return Ok(length);
+        }
         let before = self.proven.get(&hash).copied();
         if before.is_none_or(|proven| counter > u32::from(proven.counter)) {
+            if self.trying > 0 {
+                self.undo.push(Undo::Proven(hash, before));
+                if self.strategy.is_some() {
+                    self.undo.push(Undo::Strategy(hash));
+                }
+            }
             let written = if written { m.map_or(0, Move::bits) } else { 0 };
             self.mixed |= before.is_some_and(|proven| {
                 proven.written != 0 && written != 0 && proven.written != written
@@ -274,13 +400,51 @@ impl<C: Chooser> Walk<'_, C> {
             // either, so the verdicts met in its lines are not the proof's.
             self.decided.set(decided);
         }
+        if let Some(moves) = self.outside_win(pos) {
+            return Ok((moves, None, false));
+        }
         let mut ordered = legal;
         ordered.clear();
         ordered.extend(moves.iter().map(|&(.., m)| m));
-        let m = ordered[self.chooser.choose(pos, &ordered)?];
+        let mark = self.chooser.mark();
+        let (index, tried) = match self.chooser.choose(pos, &ordered, self.depth)? {
+            Choice::Proven(index) => (index, false),
+            Choice::Tried(index) => (index, true),
+            Choice::Open => {
+                self.open += 1;
+                self.leaves.open.insert(pos.hash());
+                return Ok((0, None, false));
+            }
+        };
+        let m = ordered[index];
         let next = pos.play(m);
         let replies = legal_moves(&next);
-        Ok((1 + self.defender_to_move(&next, replies)?, Some(m), true))
+        if !tried {
+            self.depth += 1;
+            let length = self.defender_to_move(&next, replies);
+            self.depth -= 1;
+            return Ok((1 + length?, Some(m), true));
+        }
+        // A partial proof's line: if it fails, the position is left open.
+        let (undo, open, decided, mixed) =
+            (self.undo.len(), self.open, self.decided.get(), self.mixed);
+        self.trying += 1;
+        self.depth += 1;
+        let length = self.defender_to_move(&next, replies);
+        self.depth -= 1;
+        self.trying -= 1;
+        match length {
+            Ok(length) => Ok((1 + length, Some(m), true)),
+            Err(_) => {
+                self.undo_to(undo);
+                self.open = open + 1;
+                self.decided.set(decided);
+                self.mixed = mixed;
+                self.chooser.back(mark);
+                self.leaves.open.insert(pos.hash());
+                Ok((0, None, false))
+            }
+        }
     }
 
     /// Whether a check leaves the defender lost at once whatever it does,
@@ -334,9 +498,18 @@ impl<C: Chooser> Walk<'_, C> {
         if self.verdict(pos)? == Some(Verdict::Loss) {
             return Ok(0);
         }
+        if let Some(moves) = self.outside_win(pos) {
+            return Ok(moves);
+        }
         if !self.line.insert(pos.hash()) {
             return Err(format!("a line repeats {}", fen(pos)));
         }
+        let longest = self.defences(pos, replies);
+        self.line.remove(&pos.hash());
+        longest
+    }
+
+    fn defences(&mut self, pos: &Position, replies: Vec<Move>) -> Result<u32, String> {
         let mut replies = replies;
         // No two moves share a number.
         replies.sort_unstable_by_key(|&m| number(pos, m));
@@ -352,7 +525,6 @@ impl<C: Chooser> Walk<'_, C> {
             }
             longest = longest.max(self.attacker_to_move(&next, legal)?);
         }
-        self.line.remove(&pos.hash());
         Ok(longest)
     }
 }
@@ -555,7 +727,7 @@ struct FromSearch<F> {
 }
 
 impl<F: FnMut(&Position) -> Option<Move>> Chooser for FromSearch<F> {
-    fn choose(&mut self, pos: &Position, moves: &[Move]) -> Result<usize, String> {
+    fn choose(&mut self, pos: &Position, moves: &[Move], _depth: u32) -> Result<Choice, String> {
         let m = (self.source)(pos)
             .ok_or_else(|| format!("no winning move recorded for {}", fen(pos)))?;
         let index = moves
@@ -563,7 +735,55 @@ impl<F: FnMut(&Position) -> Option<Move>> Chooser for FromSearch<F> {
             .position(|legal| *legal == m)
             .ok_or_else(|| format!("the recorded move is not legal in {}", fen(pos)))?;
         self.indices.push(index as u32);
-        Ok(index)
+        Ok(Choice::Proven(index))
+    }
+}
+
+/// A partial proof's moves from a search that has not proven its root: the
+/// search's own where it has proven a position, else the move it would try
+/// next (`tried`, by the position and the attacker moves played since the
+/// root) while the proof has room, else the position left open.
+struct FromPartial<F, T> {
+    source: F,
+    tried: T,
+    indices: Vec<u32>,
+    /// The most moves the partial proof writes, beyond which every position
+    /// not proven is left open.
+    most: usize,
+    /// The attacker positions tried already, left open when met again, so
+    /// that the proof does not repeat their lines.
+    seen: HashSet<u64>,
+}
+
+impl<F, T> Chooser for FromPartial<F, T>
+where
+    F: FnMut(&Position) -> Option<Move>,
+    T: FnMut(&Position, u32) -> Option<Move>,
+{
+    fn choose(&mut self, pos: &Position, moves: &[Move], depth: u32) -> Result<Choice, String> {
+        let index_of = |m: Move| moves.iter().position(|legal| *legal == m);
+        if let Some(index) = (self.source)(pos).and_then(index_of) {
+            self.indices.push(index as u32);
+            return Ok(Choice::Proven(index));
+        }
+        if self.indices.len() < self.most
+            && self.seen.insert(pos.hash())
+            && let Some(index) = (self.tried)(pos, depth).and_then(index_of)
+        {
+            self.indices.push(index as u32);
+            return Ok(Choice::Tried(index));
+        }
+        self.indices.push(OPEN);
+        Ok(Choice::Open)
+    }
+
+    fn mark(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn back(&mut self, mark: usize) {
+        self.indices.truncate(mark);
+        self.indices.push(OPEN);
     }
 }
 
@@ -574,16 +794,20 @@ struct FromFile<'a> {
 }
 
 impl Chooser for FromFile<'_> {
-    fn choose(&mut self, pos: &Position, moves: &[Move]) -> Result<usize, String> {
+    fn choose(&mut self, pos: &Position, moves: &[Move], _depth: u32) -> Result<Choice, String> {
         let index = *self
             .indices
             .get(self.next)
-            .ok_or("the proof's moves run out")? as usize;
+            .ok_or("the proof's moves run out")?;
         self.next += 1;
+        if index == OPEN {
+            return Ok(Choice::Open);
+        }
+        let index = index as usize;
         if index >= moves.len() {
             return Err(format!("move {index} of {} in {}", moves.len(), fen(pos)));
         }
-        Ok(index)
+        Ok(Choice::Proven(index))
     }
 }
 
@@ -665,34 +889,98 @@ fn walk_once(
     tablebase: Option<&Tablebase>,
     source: impl FnMut(&Position) -> Option<Move>,
 ) -> Result<(Header, Vec<u32>, bool), String> {
-    let board = Position::from_atomic(root);
-    let pieces = tablebase.map_or(0, Tablebase::max_pieces);
-    let mut walk = Walk {
+    let chooser = FromSearch {
+        source,
+        indices: Vec::new(),
+    };
+    let (mut header, chooser, mixed) = walk_with(root, attacker, tablebase, chooser)?;
+    if header.open > 0 {
+        return Err("the search's proof leaves positions open".into());
+    }
+    header.positions = chooser.indices.len() as u64;
+    Ok((header, chooser.indices, mixed))
+}
+
+/// A walk from `root`, the position on the board, with its moves from
+/// `chooser`.
+fn new_walk<'a, C: Chooser>(
+    board: &Position,
+    attacker: Color,
+    tablebase: Option<&'a Tablebase>,
+    outside: Option<&'a Outside>,
+    pieces: usize,
+    chooser: C,
+) -> Walk<'a, C> {
+    Walk {
         attacker,
         tablebase,
+        outside,
+        root: board.hash(),
+        used: Vec::new(),
+        leaves: Leaves::default(),
+        open: 0,
+        depth: 0,
+        undo: Vec::new(),
+        trying: 0,
         pieces,
-        chooser: FromSearch {
-            source,
-            indices: Vec::new(),
-        },
+        chooser,
         proven: HashMap::new(),
         mixed: false,
         strategy: None,
         decided: Cell::new(0),
         line: HashSet::new(),
-    };
+    }
+}
+
+/// Walks a proof from a search with `chooser`, ending lines at the outside
+/// verdicts the tables carry: its header, the chooser with its moves, and
+/// whether it wrote some position at two counters with two moves.
+fn walk_with<C: Chooser>(
+    root: &Atomic,
+    attacker: Color,
+    tablebase: Option<&Tablebase>,
+    chooser: C,
+) -> Result<(Header, C, bool), String> {
+    let board = Position::from_atomic(root);
+    let pieces = tablebase.map_or(0, Tablebase::max_pieces);
+    let outside = tablebase.and_then(Tablebase::outside);
+    let mut walk = new_walk(&board, attacker, tablebase, outside, pieces, chooser);
     let length = walk.root(&board)?;
-    let mixed = walk.mixed;
-    let indices = walk.chooser.indices;
     // Tables the proof never needed are not asked of its checkers.
     let header = Header {
         root: Fen::from_position(root, EnPassantMode::Legal).to_string(),
         attacker: (attacker != board.turn()).then_some(attacker),
         tablebases: walk.decided.get(),
         moves: length,
-        positions: indices.len() as u64,
+        positions: 0,
+        outside: walk.used,
+        open: walk.open,
     };
-    Ok((header, indices, mixed))
+    Ok((header, walk.chooser, walk.mixed))
+}
+
+/// A partial proof of `attacker`'s win from `root`, from a search that has
+/// not proven it (`Choice`): the search's proofs where it has them, else the
+/// move `tried` gives, the one the search would try next, and positions with
+/// neither, or past `most` moves written, left open. Its header and moves.
+pub fn walk_partial(
+    root: &Atomic,
+    attacker: Color,
+    tablebase: Option<&Tablebase>,
+    source: impl FnMut(&Position) -> Option<Move>,
+    tried: impl FnMut(&Position, u32) -> Option<Move>,
+    most: usize,
+) -> Result<(Header, Vec<u32>), String> {
+    let chooser = FromPartial {
+        source,
+        tried,
+        indices: Vec::new(),
+        most,
+        seen: HashSet::new(),
+    };
+    let (mut header, chooser, _) = walk_with(root, attacker, tablebase, chooser)?;
+    header.positions = chooser.indices.len() as u64;
+    Ok((header, chooser.indices))
 }
 
 /// A proof's file: its header line, then its moves in a zstd frame.
@@ -763,8 +1051,15 @@ fn header_line(header: &Header) -> String {
     let attacker = header.attacker.map_or(String::new(), |attacker| {
         format!(r#","attacker":"{attacker}""#)
     });
+    let mut extra = String::new();
+    if !header.outside.is_empty() {
+        extra += &format!(r#","outside":{}"#, json!(header.outside));
+    }
+    if header.open > 0 {
+        extra += &format!(r#","open":{}"#, header.open);
+    }
     format!(
-        r#"{{"provari":{VERSION},"variant":"atomic","root":{}{attacker},"tablebases":{},"moves":{},"positions":{}}}"#,
+        r#"{{"provari":{VERSION},"variant":"atomic","root":{}{attacker},"tablebases":{},"moves":{},"positions":{}{extra}}}"#,
         json!(header.root),
         header.tablebases,
         header.moves,
@@ -782,7 +1077,11 @@ pub fn read(path: &Path) -> Result<Option<(Header, Vec<u32>)>, String> {
 /// A proof's header and moves from the bytes of its file; none for JSON
 /// lines.
 pub fn decode(bytes: &[u8]) -> Result<Option<(Header, Vec<u32>)>, String> {
-    let Some(end) = bytes.iter().take(4096).position(|&byte| byte == b'\n') else {
+    let Some(end) = bytes
+        .iter()
+        .take(MOST_HEADER)
+        .position(|&byte| byte == b'\n')
+    else {
         return Ok(None);
     };
     let Ok(head) = serde_json::from_slice::<Value>(&bytes[..end]) else {
@@ -810,6 +1109,23 @@ pub fn decode(bytes: &[u8]) -> Result<Option<(Header, Vec<u32>)>, String> {
         tablebases: number("tablebases")? as usize,
         moves: number("moves")? as u32,
         positions: number("positions")?,
+        outside: match head.get("outside") {
+            None => Vec::new(),
+            Some(list) => list
+                .as_array()
+                .ok_or("a bad outside list")?
+                .iter()
+                .map(|entry| {
+                    let fen = entry[0].as_str().ok_or("a bad outside verdict")?;
+                    let moves = entry[1].as_u64().ok_or("a bad outside verdict")?;
+                    Ok((fen.to_owned(), moves as u32))
+                })
+                .collect::<Result<_, &str>>()?,
+        },
+        open: match head.get("open") {
+            None => 0,
+            Some(open) => open.as_u64().ok_or("a bad open count")?,
+        },
     };
     let body = zstd::bulk::decompress(&bytes[end + 1..], header.positions as usize * 2 + 1)
         .map_err(|e| format!("a damaged proof: {e}"))?;
@@ -837,6 +1153,17 @@ pub fn strategy(
     indices: &[u32],
     tablebase: Option<&Tablebase>,
 ) -> Result<(Atomic, Color, Strategy), String> {
+    strategy_leaves(header, indices, tablebase)
+        .map(|(root, attacker, moves, _)| (root, attacker, moves))
+}
+
+/// `strategy`, and where its lines end otherwise than by the rules or the
+/// tables: at outside verdicts, and, in a partial proof, open.
+pub fn strategy_leaves(
+    header: &Header,
+    indices: &[u32],
+    tablebase: Option<&Tablebase>,
+) -> Result<(Atomic, Color, Strategy, Leaves), String> {
     let fen: Fen = header
         .root
         .parse()
@@ -856,22 +1183,22 @@ pub fn strategy(
         Some(attacker) if attacker != board.turn() => attacker,
         Some(_) => return Err("the header names the side to move as the attacker".into()),
     };
-    let mut walk = Walk {
+    let listed = Outside::listed(&header.outside, attacker)?;
+    let mut walk = new_walk(
+        &board,
         attacker,
-        tablebase: tablebase.filter(|_| header.tablebases > 0),
-        pieces: header.tablebases,
-        chooser: FromFile { indices, next: 0 },
-        proven: HashMap::new(),
-        mixed: false,
-        strategy: Some(Strategy::new()),
-        decided: Cell::new(0),
-        line: HashSet::new(),
-    };
+        tablebase.filter(|_| header.tablebases > 0),
+        Some(&listed).filter(|listed| !listed.is_empty()),
+        header.tablebases,
+        FromFile { indices, next: 0 },
+    );
+    walk.strategy = Some(Strategy::new());
     let length = walk.root(&board)?;
-    if walk.chooser.next != indices.len() || length != header.moves {
+    if walk.chooser.next != indices.len() || length != header.moves || walk.open != header.open {
         return Err("the proof does not match its header".into());
     }
-    Ok((root, attacker, walk.strategy.unwrap_or_default()))
+    let leaves = std::mem::take(&mut walk.leaves);
+    Ok((root, attacker, walk.strategy.unwrap_or_default(), leaves))
 }
 
 /// A win whose two rook positions, A (rook c7, king e8) and B (rook f7, king

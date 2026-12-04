@@ -16,11 +16,43 @@ use crate::tablebase::{Tablebase, Verdict};
 /// Attacker boards and their winning moves; none for a tablebase win.
 pub type Moves = HashMap<u64, Option<Move>>;
 
+/// Where a proof's lines end otherwise than by the rules or the tables, by
+/// board: positions an outside verdict settles, either side to move, with
+/// the attacker moves each counts (`outside`); and the attacker positions a
+/// partial proof leaves open, which count none.
+#[derive(Clone, Default)]
+pub struct Leaves {
+    pub outside: HashMap<u64, u32>,
+    pub open: HashSet<u64>,
+}
+
+impl Leaves {
+    /// How a line ends at this board, if it ends otherwise.
+    pub fn ending(&self, hash: u64) -> Option<Ending> {
+        if let Some(&moves) = self.outside.get(&hash) {
+            return Some(Ending::Outside(moves));
+        }
+        self.open.contains(&hash).then_some(Ending::Open)
+    }
+}
+
+/// How a line ends at a position its proof does not play on from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ending {
+    /// Settled by an outside verdict, counting so many attacker moves.
+    Outside(u32),
+    /// Left open by a partial proof.
+    Open,
+}
+
 /// A subproof's tree size and length in attacker moves.
 #[derive(Clone, Copy, Debug)]
 pub struct Measure {
     pub tree: u64,
     pub length: u32,
+    /// Whether a line of the subproof ends open (a partial proof's), which
+    /// makes its length a lower bound.
+    pub open: bool,
 }
 
 /// A capture that wins at once, which the checkers find for themselves.
@@ -42,6 +74,7 @@ fn wins_by_capture(pos: &Atomic, attacker: Color) -> bool {
 /// position itself, and the line being walked, to catch a repetition.
 #[derive(Default)]
 pub struct Walk {
+    pub leaves: Leaves,
     pub measures: HashMap<u64, Measure>,
     pub positions: HashMap<u64, Atomic>,
     active: HashSet<u64>,
@@ -77,9 +110,29 @@ pub fn measure(
     }
     let probe = |pos: &Atomic| tablebase.and_then(|tables| tables.probe(pos));
     let measure = if probe(pos) == Some(Verdict::Win) {
-        Measure { tree: 1, length: 0 }
+        Measure {
+            tree: 1,
+            length: 0,
+            open: false,
+        }
     } else if wins_by_capture(pos, attacker) {
-        Measure { tree: 0, length: 1 }
+        Measure {
+            tree: 0,
+            length: 1,
+            open: false,
+        }
+    } else if let Some(ending) = walk.leaves.ending(here)
+        && moves.get(&here).is_none_or(Option::is_none)
+    {
+        let (length, open) = match ending {
+            Ending::Outside(moves) => (moves, false),
+            Ending::Open => (0, true),
+        };
+        Measure {
+            tree: 1,
+            length,
+            open,
+        }
     } else {
         let m = moves
             .get(&here)
@@ -99,6 +152,7 @@ pub fn measure(
         Measure {
             tree: replies.tree.saturating_add(1),
             length: replies.length + 1,
+            open: replies.open,
         }
     };
     walk.measures.insert(here, measure);
@@ -114,11 +168,22 @@ pub fn measure_after(
     tablebase: Option<&Tablebase>,
     walk: &mut Walk,
 ) -> Result<Measure, String> {
-    let mut total = Measure { tree: 0, length: 0 };
+    let mut total = Measure {
+        tree: 0,
+        length: 0,
+        open: false,
+    };
     if !matches!(status(after, attacker), Status::Open)
         || tablebase.and_then(|tables| tables.probe(after)) == Some(Verdict::Loss)
     {
         return Ok(total);
+    }
+    if let Some(Ending::Outside(moves)) = walk.leaves.ending(hash(after)) {
+        return Ok(Measure {
+            tree: 0,
+            length: moves,
+            open: false,
+        });
     }
     for reply in after.legal_moves() {
         let mut next = after.clone();
@@ -127,6 +192,7 @@ pub fn measure_after(
             let child = measure(&next, attacker, moves, tablebase, walk)?;
             total.tree = total.tree.saturating_add(child.tree);
             total.length = total.length.max(child.length);
+            total.open |= child.open;
         }
     }
     Ok(total)

@@ -450,6 +450,39 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
     }
 
+    /// The move a search that has not proven `pos`, an attacker position
+    /// `depth` attacker moves below the root, would try next, for a partial
+    /// proof (`format::walk_partial`): the one into a proven child, else into
+    /// the child the table gives the lowest proof number and does not refute;
+    /// none where the table holds none of its children, or no moves are left.
+    pub fn tried_move(&self, pos: &Position, depth: u32) -> Option<Move> {
+        let left = match self.most {
+            Some(most) => most.checked_sub(depth)?.checked_sub(1)?,
+            None => u32::MAX,
+        };
+        let mut best: Option<(u32, Move)> = None;
+        for &m in pos.pseudo_legal().as_slice() {
+            if !pos.legal(m) {
+                continue;
+            }
+            let next = pos.play(m);
+            let (hash, counter) = (next.hash(), next.halfmoves());
+            if self.proof_within(hash, counter, left).is_some() {
+                return Some(m);
+            }
+            let Some(value) = self.lookup(self.key(hash, left), counter, |_| false) else {
+                continue;
+            };
+            if value.numbers.disproof == 0 {
+                continue;
+            }
+            if best.is_none_or(|(proof, _)| value.numbers.proof < proof) {
+                best = Some((value.numbers.proof, m));
+            }
+        }
+        best.map(|(_, m)| m)
+    }
+
     /// Scores a position's moves into `children`, with `remaining` attacker
     /// moves left, and returns the step its evaluation scaled their starting
     /// numbers by.
@@ -916,6 +949,29 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // Most children are new: one bit of the filter says so for both tables.
         if seen && self.proof_within(hash, counter, remaining).is_some() {
             return child(Value::WON, false);
+        }
+        // An outside verdict settles a child as the tables do, at any counter:
+        // won where the attacker wins within the moves left, its proof kept
+        // with the moves the verdict counts; refuted where the defender wins.
+        // A win that takes more moves than are left is searched as usual.
+        if !self.exact
+            && let Some(outside) = self.var.tablebase.and_then(Tablebase::outside)
+            && let Some(verdict) = outside.get(hash)
+        {
+            if verdict.winner != self.attacker {
+                return child(Value::DRAWN, false);
+            }
+            if verdict.moves <= remaining {
+                self.add_proof(
+                    hash,
+                    Proof {
+                        m: None,
+                        length: verdict.moves,
+                        limit: LAST,
+                    },
+                );
+                return child(Value::WON, false);
+            }
         }
         // The tables decide a child reached by a capture or pawn move, with
         // any moves left.

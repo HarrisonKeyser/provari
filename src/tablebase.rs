@@ -10,8 +10,13 @@ use shakmaty::{Position, variant::Atomic};
 use shakmaty_syzygy::filesystem::{Filesystem, RandomAccessFile, ReadHint};
 use shakmaty_syzygy::{Tablebase as Tables, Wdl};
 
+use crate::outside::Outside;
+
 pub struct Tablebase {
     tables: Tables<Atomic>,
+    /// Outside verdicts a search takes as settled (`outside`), which ride
+    /// with the tables as they reach every search the tables do.
+    outside: Option<Arc<Outside>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,14 +44,40 @@ impl Tablebase {
                 return Err(named(none));
             }
         }
-        Ok(Tablebase { tables })
+        Ok(Tablebase {
+            tables,
+            outside: None,
+        })
+    }
+
+    /// No tables at all, to carry outside verdicts alone.
+    pub fn none() -> Tablebase {
+        Tablebase {
+            tables: Tables::new(),
+            outside: None,
+        }
+    }
+
+    /// The tables with outside verdicts a search takes as settled.
+    pub fn with_outside(mut self, outside: Outside) -> Tablebase {
+        self.outside = Some(Arc::new(outside));
+        self
+    }
+
+    /// The outside verdicts the tables carry, if any.
+    #[inline(always)]
+    pub fn outside(&self) -> Option<&Outside> {
+        self.outside.as_deref()
     }
 
     /// Tables from files held in memory, as the browser build has them.
     pub fn from_memory(files: Arc<Memory>) -> io::Result<Tablebase> {
         let mut tables = Tables::with_filesystem(files);
         tables.add_directory(Memory::ROOT)?;
-        Ok(Tablebase { tables })
+        Ok(Tablebase {
+            tables,
+            outside: None,
+        })
     }
 
     /// The most pieces the tables hold.

@@ -70,6 +70,28 @@ without `--progress` a search keeps none.
 | `--no-eval` | | The same as `--guide none`. |
 | `--seed S` | 0 | Varies the search, deterministically. |
 | `--search dfpn\|exhaustive` | `dfpn` | Proof-number search, or a plain win-in-N search as a baseline. |
+| `--outside FILE` | none | Outside verdicts the search takes as settled, below. |
+| `--partial` | off | Writes a partial proof when the search ends without a win, and stops when standard input says `stop`, below. |
+
+**Outside verdicts.** `--outside FILE` names positions another source, such
+as a database of solved positions, declares won: one a line, a FEN, the side
+that wins (`white` or `black`) and, if known, the attacker moves its win
+takes, separated by tabs or `;`. The search takes them as settled wherever
+it meets them, at any 50-move counter, as it takes tablebase wins: a line
+reaching one the attacker wins ends there, counting its moves (none where
+the file gives none), and one the defender wins is refuted. A win the moves
+left under `--most` cannot hold is searched as usual. A proof that ends
+lines at them lists those positions in its header, and holds only if they
+are won: `provari check` checks it only with `--outside`.
+
+**Partial proofs.** With `--partial` and `--proofs PATH`, a search that ends
+without a win, at its budget or told to stop, writes what it has as a
+partial proof, beside PATH with `-partial` before its extension: the
+search's proofs where it has them, elsewhere the move it would have tried
+next, and positions it knows nothing of left open. `provari line` reads it,
+its open lines marked `open`, and `provari check` checks every other line
+and says how many it leaves open. With `--partial`, a line `stop` on
+standard input stops the search as its deadline would.
 
 ## Searching many positions
 
@@ -90,7 +112,10 @@ the rules of [shakmaty](https://github.com/niklasf/shakmaty) and none of the
 search's code. It prints a JSON line for each proof with `valid`: true,
 false, or null when it cannot check it (tablebases missing, or past its
 limits, such as `--seconds S` per proof). It exits with 1 unless every proof
-is valid. `--compact-only` refuses proofs in JSON lines. A check walks at
+is valid. `--compact-only` refuses proofs in JSON lines. A proof that rests
+on outside verdicts (`prove --outside`) is checked only with `--outside`,
+which takes them as won, and its line says how many there are; a partial
+proof is never valid, and its line says how many positions it leaves open. A check walks at
 most 20 million positions, some 10 GB; for larger proofs, `--memory MB` sets
 the memory its walks may take, 2,000 positions a MB, shared among
 `--workers`.

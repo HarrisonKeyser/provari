@@ -307,11 +307,20 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
     let list = |key: &str| result[key].as_array().unwrap_or(&empty);
     let mut text = String::new();
     if let Some(mate) = number("mate").filter(|_| result["found"] == true) {
-        text = match result["tablebases"] == true {
-            true => format!(
+        let outside = result.get("outside").is_some();
+        text = match (result["tablebases"] == true, outside) {
+            (true, false) => format!(
                 "{side} wins within {mate} moves, where every line mates or reaches a tablebase win"
             ),
-            false => format!("{side} mates in {mate}"),
+            (false, true) => format!(
+                "{side} wins within {mate} moves, where every line mates or reaches a position \
+                 an outside verdict wins"
+            ),
+            (true, true) => format!(
+                "{side} wins within {mate} moves, where every line mates or reaches a tablebase \
+                 win or a position an outside verdict wins"
+            ),
+            (false, false) => format!("{side} mates in {mate}"),
         };
         if let Some(first) = number("first_mate").filter(|&first| first != mate) {
             text.push_str(&format!(", shortened from {first}"));
@@ -355,6 +364,12 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
                 short(moves)
             ));
         }
+        if let Some(outside) = number("outside") {
+            text.push_str(&format!(
+                "\nIt ends lines at {outside} position{} an outside verdict wins.",
+                if outside == 1 { "" } else { "s" }
+            ));
+        }
     } else if result["refuted"] == true {
         text = match number("most") {
             Some(1) => format!("{side} has no win in 1 move"),
@@ -367,6 +382,21 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
         let line = plies(root, attacker, list("line"), list("open"));
         if !line.is_empty() {
             text.push_str(&format!("\nHardest line: {}", line.join(" ")));
+        }
+        if let (Some(path), Some(moves), Some(open)) = (
+            result["partial"].as_str(),
+            number("partial_moves"),
+            number("partial_open"),
+        ) {
+            text.push_str(&format!(
+                "\nPartial proof written to {path} ({} moves, {} position{} left open).",
+                short(moves),
+                short(open),
+                if open == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(error) = result["partial_error"].as_str() {
+            text.push_str(&format!("\nNo partial proof: {error}"));
         }
         if let Some([proof, disproof]) = result["root"].as_array().map(Vec::as_slice) {
             let number = |value: &Value| short(value.as_u64().unwrap_or_default());

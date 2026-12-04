@@ -14,6 +14,7 @@ pub mod lines;
 pub mod model;
 pub mod moves;
 pub mod nnue;
+pub mod outside;
 pub mod pause;
 pub mod proofs;
 #[cfg(not(target_arch = "wasm32"))]

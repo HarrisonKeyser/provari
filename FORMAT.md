@@ -73,9 +73,16 @@ with zstd's checksum, so that a damaged file shows as damaged):
 - `moves`: the proof's length, the most attacker moves any line takes; a
   tablebase win counts as won where it is reached.
 - `positions`: the number of moves written.
+- `outside`: only in a proof that rests on outside verdicts (`provari prove
+  --outside`): a list of `[FEN, moves]`, the positions another source, such
+  as a database of solved positions, declares won for the attacker, and the
+  attacker moves each counts (0 where the source gives none, as a tablebase
+  win counts). Their FENs' counters do not count: a verdict holds at any.
+- `open`: only in a partial proof (`provari prove --partial`): the number of
+  attacker positions it leaves open, at least 1.
 
-The header has exactly these fields, `attacker` only where it is needed, so
-that a proof has one header. The frame's content is the moves, each an
+The header has exactly these fields, `attacker`, `outside` and `open` only
+where they are needed, so that a proof has one header. The frame's content is the moves, each an
 unsigned LEB128 number in its shortest form: one byte for an index below
 128, two above (never met in practice). It holds exactly `positions`
 numbers.
@@ -95,17 +102,22 @@ check(root):
 attacker(X):                      # the attacker to move; X not over, counter < 100
     if X's position is proven at a counter at least X's: done
     if X is settled (below): X is proven
+    else if X is not the root and `outside` lists it: X is proven
     else:
-        i = next move; it must be below the number of X's legal moves
+        i = next move
+        if i is 16383 (a partial proof): X is open, done
+        it must be below the number of X's legal moves
         Y = X after its move i
         defender(Y)
         X is proven
-    record X's position as proven at X's counter, if higher than before
+    record X's position as proven at X's counter, if higher than before,
+    unless a line below it ended open
 
 defender(Y):                      # the defender to move
     if Y is over: it must be won, done
     if Y's counter is 100 or more: fail
     if the tablebases lose Y: done
+    if Y is not the root and `outside` lists it: done
     for each legal move of Y in square order, reaching X:
         if X is over, or X's counter is 100 or more: fail
         attacker(X)
@@ -133,6 +145,18 @@ their counters, form no cycle. The positions inside a settled win need no
 links: one equal to an earlier position of its line would have settled that
 position too, and one reached by a capture or pawn move cannot equal an
 earlier position at all.
+
+**Outside verdicts and partial proofs**: a position `outside` lists ends its
+lines as won, counting the moves listed, attacker to move or not; its
+counter does not count, and it allows 99 for the counter below. A proof
+with `outside` holds only if those positions are won, which a checker cannot
+see for itself: `provari check` says it cannot check such a proof unless
+given `--outside`, and then says how many verdicts the proof rests on. An
+open position (the number 16383, written in two bytes) counts 0 and allows
+99; a position with an open line below it is not recorded as proven, so it
+is walked again where met again. A partial proof is no proof: a checker
+walks it all, and rejects it if anything else fails, but even if nothing
+does it says how many positions are left open rather than that it is valid.
 
 **Length**: the most attacker moves a line takes. An attacker position won
 by the tablebases counts 0, one with a move that wins at once 1, and one

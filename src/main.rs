@@ -126,6 +126,51 @@ struct Options {
     tablebase_memory: Option<usize>,
     /// Antichess: a bench worker keeps what earlier searches learned.
     share: bool,
+    /// Outside verdicts the search takes as settled (`outside`).
+    outside: Option<PathBuf>,
+    /// A search that ends without a win writes a partial proof, and stops
+    /// when told to on standard input.
+    partial: bool,
+}
+
+/// Set when standard input says `stop`, for a search run with `--partial`:
+/// it stops as at its deadline, and writes its partial proof.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The most moves a partial proof writes: past them, every position not
+/// proven is left open.
+const PARTIAL_MOST: usize = 2_000_000;
+
+/// Watches standard input for a line `stop`, which stops the search
+/// (`STOP`). A program that runs provari can so stop it and still have its
+/// partial proof; input that ends stops nothing.
+fn watch_for_stop() {
+    let _ = std::thread::Builder::new().spawn(|| {
+        for line in std::io::stdin().lock().lines() {
+            match line {
+                Ok(line) if line.trim() == "stop" => {
+                    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+/// Where a partial proof goes: beside the proof, `-partial` before its
+/// extension.
+fn partial_path(proof: &Path) -> PathBuf {
+    let stem = proof.file_stem().map_or_else(
+        || "proof".into(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = proof.extension().map_or_else(
+        || format::EXTENSION.to_owned(),
+        |e| e.to_string_lossy().into_owned(),
+    );
+    proof.with_file_name(format!("{stem}-partial.{extension}"))
 }
 
 fn main() {
@@ -268,6 +313,8 @@ Main options:
   --tablebases DIR[:DIR]   Lichess's Atomic Syzygy tables (.atbw), for endings
   --shorten                after a win, looks for shorter ones in the budget
   --proofs PATH            where prove writes its proof (bench: a folder)
+  --outside FILE           positions declared won elsewhere, taken as settled
+  --partial                a search without a win writes a partial proof
   --out PATH               where bench and convert write
   --workers N              searches or checks at a time
   --progress S             reports a search's progress every S seconds
@@ -307,6 +354,8 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         table: None,
         tablebase_memory: None,
         share: false,
+        outside: None,
+        partial: false,
     };
     let mut free = Vec::new();
     let mut iter = args.iter();
@@ -374,6 +423,8 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
                     Some(value()?.parse().map_err(|_| "bad --tablebase-memory")?)
             }
             "--share" => options.share = true,
+            "--outside" => options.outside = Some(value()?.into()),
+            "--partial" => options.partial = true,
             // A misspelled option would otherwise pass for a FEN's field, a
             // move or a file, and a run go on without it.
             unknown if unknown.starts_with("--") => {
@@ -595,12 +646,22 @@ impl Inputs {
             }
             _ => None,
         };
+        let mut tablebase = options
+            .tablebases
+            .as_deref()
+            .map(|dir| Tablebase::open(dir).map_err(|e| format!("tablebases: {e}")))
+            .transpose()?;
+        if let Some(path) = &options.outside {
+            let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let outside = provari::outside::Outside::read(&text)?;
+            tablebase = Some(
+                tablebase
+                    .unwrap_or_else(Tablebase::none)
+                    .with_outside(outside),
+            );
+        }
         let inputs = Inputs {
-            tablebase: options
-                .tablebases
-                .as_deref()
-                .map(|dir| Tablebase::open(dir).map_err(|e| format!("tablebases: {e}")))
-                .transpose()?,
+            tablebase,
             network,
             model,
         };
@@ -677,6 +738,9 @@ impl Inputs {
         if let Some(share) = options.drop_mates_at {
             search.set_drop_mates_at(share);
         }
+        if options.partial {
+            search.set_stop(&STOP);
+        }
         Ok(search)
     }
 }
@@ -719,6 +783,7 @@ fn run(
     let longest = options.status.is_some();
     let mut started = Instant::now();
     let mut shortened = None;
+    let mut partial = None;
     let (moves, first_ms, nodes, (full, dropped, short_drops), root_numbers, written, hardest) =
         if options.search == "exhaustive" {
             // The baseline has no node budget: only a time limit.
@@ -814,6 +879,27 @@ fn run(
                 search.short_drops(),
             );
             let hardest = moves.is_none().then(|| search.line());
+            if moves.is_none()
+                && options.partial
+                && let Some(proof) = proof
+                && !is_jsonl(proof)
+            {
+                let path = partial_path(proof);
+                partial = Some(
+                    format::walk_partial(
+                        &root,
+                        attacker,
+                        tablebase,
+                        |pos| search.proof_move(pos, true),
+                        |pos, depth| search.tried_move(pos, depth),
+                        PARTIAL_MOST,
+                    )
+                    .and_then(|(header, indices)| {
+                        format::save(&path, &format::file(&header, &indices)?)?;
+                        Ok((path, header.positions, header.open, header.outside.len()))
+                    }),
+                );
+            }
             (
                 moves,
                 first_ms,
@@ -894,6 +980,18 @@ fn run(
             result["refuted"] = json!(true);
         }
     }
+    match partial {
+        Some(Ok((path, positions, open, outside))) => {
+            result["partial"] = json!(path.display().to_string());
+            result["partial_moves"] = json!(positions);
+            result["partial_open"] = json!(open);
+            if outside > 0 {
+                result["partial_outside"] = json!(outside);
+            }
+        }
+        Some(Err(error)) => result["partial_error"] = json!(error),
+        None => {}
+    }
     // Cut short, the line the search stopped on, the hardest it met, with
     // the moves still open along it, where the search kept it: while it
     // reported, or for people (`Dfpn::line`).
@@ -908,6 +1006,9 @@ fn run(
         Some(Ok(written)) => {
             if proof.is_some() {
                 result[written.field] = json!(written.count);
+            }
+            if written.outside > 0 {
+                result["outside"] = json!(written.outside);
             }
             // For people: a longest line, and whether lines may end at
             // tablebase wins, which makes the length a bound.
@@ -951,6 +1052,8 @@ struct Shortened {
 /// with the size, whether lines may end at tablebase wins, and a longest
 /// line, with whether it ends at one, if asked for.
 struct Written {
+    /// The outside verdicts the proof ends lines at.
+    outside: usize,
     length: u32,
     rewritten: bool,
     field: &'static str,
@@ -1004,12 +1107,16 @@ fn write_proof(
         }
         let longest = match longest {
             true => {
-                let (_, _, moves) = format::strategy(&header, &indices, tablebase)?;
-                Some(lines::Proof::new(attacker, moves).longest_line(root, tablebase)?)
+                let (_, _, moves, leaves) = format::strategy_leaves(&header, &indices, tablebase)?;
+                Some(
+                    lines::Proof::with_leaves(attacker, moves, leaves)
+                        .longest_line(root, tablebase)?,
+                )
             }
             false => None,
         };
         return Ok(Written {
+            outside: header.outside.len(),
             length: header.moves,
             rewritten,
             field: "proof_moves",
@@ -1077,6 +1184,7 @@ fn write_proof(
         false => None,
     };
     Ok(Written {
+        outside: 0,
         length,
         rewritten: furthest,
         field: "proof_positions",
@@ -1192,7 +1300,14 @@ fn refine(args: &[String]) -> Result<(), String> {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn_scoped(scope, || {
-                let (root, attacker, moves) = read_moves(input, tablebase)?;
+                let (root, attacker, moves, leaves) = read_moves(input, tablebase)?;
+                if !leaves.outside.is_empty() || !leaves.open.is_empty() {
+                    return Err(
+                        "refine reads only proofs that end their lines by the rules \
+                                and the tables, without outside verdicts or open positions"
+                            .into(),
+                    );
+                }
                 let settings = provari::refine::Settings {
                     objective,
                     nodes: options.nodes,
@@ -1262,6 +1377,9 @@ fn prove(args: &[String]) -> Result<bool, String> {
     }
     let inputs = Inputs::open(&options, true)?;
     let proof = options.proofs.clone();
+    if options.partial {
+        watch_for_stop();
+    }
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK)
@@ -1342,9 +1460,9 @@ fn bench(args: &[String]) -> Result<(), String> {
 fn read_moves(
     input: &str,
     tablebase: Option<&Tablebase>,
-) -> Result<(Atomic, Color, walk::Moves), String> {
+) -> Result<(Atomic, Color, walk::Moves, walk::Leaves), String> {
     if let Some((header, indices)) = format::read(Path::new(input))? {
-        return format::strategy(&header, &indices, tablebase);
+        return format::strategy_leaves(&header, &indices, tablebase);
     }
     let text = fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let mut lines = text.lines();
@@ -1367,7 +1485,7 @@ fn read_moves(
         };
         moves.entry(search::hash(&pos)).or_insert(m);
     }
-    Ok((root, attacker, moves))
+    Ok((root, attacker, moves, walk::Leaves::default()))
 }
 
 /// Shows a checked proof's lines: `provari line PROOF [MOVES]
@@ -1407,11 +1525,12 @@ fn show_line(
     until: Option<u32>,
 ) -> Result<Value, String> {
     let tablebase = inputs.tablebase.as_ref();
-    let (root, attacker, moves) = read_moves(input, tablebase)?;
+    let (root, attacker, moves, leaves) = read_moves(input, tablebase)?;
     let (result, text) = lines::show(
         root,
         attacker,
         moves,
+        leaves,
         tablebase,
         played,
         pgn.is_some(),
@@ -1839,6 +1958,7 @@ mod tests {
     fn a_longer_rewrite_is_not_the_shortest() {
         let written = |length, rewritten| {
             Some(Ok(super::Written {
+                outside: 0,
                 length,
                 rewritten,
                 field: "proof_moves",
