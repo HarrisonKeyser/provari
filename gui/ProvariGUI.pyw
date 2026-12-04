@@ -1206,6 +1206,540 @@ class Tooltip:
             self.tip = None
 
 
+# ------------------------------------------------------------------- AtomicDB
+
+ATOMICDB_URL = "https://belzedar.duckdns.org"
+SHARES_DIR = os.path.join(APP_DIR, "shares")
+CRED_TARGET = "ProvariSolver/AtomicDB"
+
+
+def pos_key(fen):
+    """A position as AtomicDB keys it: the FEN without the move counters."""
+    return " ".join(fen.split()[:4])
+
+
+class AtomicDBError(Exception):
+    pass
+
+
+class AtomicDBAuthError(AtomicDBError):
+    pass
+
+
+class AtomicDBClient:
+    """The documented AtomicDB API (see its Site Guide): query, request, my-queue, queue-cancel.
+    Calls are spaced out (at most `rate` a second; the server allows 20) and retried on network
+    errors, 5xx and 429 with a growing pause."""
+
+    def __init__(self, base=ATOMICDB_URL, username="", password="", rate=8.0):
+        self.base = base.rstrip("/")
+        self.username, self.password = username, password
+        self.gap = 1.0 / max(0.5, rate)
+        self._lock = threading.Lock()
+        self._last = 0.0
+        self.calls = 0
+
+    def _creds(self):
+        return {"username": self.username, "password": self.password}
+
+    def _call(self, path, params=None, data=None, timeout=45):
+        import urllib.request
+        import urllib.parse
+        import urllib.error
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        body = urllib.parse.urlencode(data).encode() if data is not None else None
+        headers = {"User-Agent": "ProvariSolver (+https://github.com/HarrisonKeyser/provari-gui)",
+                   "Accept": "application/json"}
+        delay = 5.0
+        for attempt in range(5):
+            with self._lock:  # keep calls spaced out
+                wait = self._last + self.gap - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                self._last = time.time()
+            self.calls += 1
+            try:
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    status, raw = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                status, raw = e.code, e.read()
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                if attempt == 4:
+                    raise AtomicDBError(f"could not reach AtomicDB: {getattr(e, 'reason', e)}")
+                time.sleep(delay)
+                delay = min(delay * 2, 120)
+                continue
+            if status == 429 or status >= 500:
+                if attempt == 4:
+                    raise AtomicDBError(f"AtomicDB answered HTTP {status}")
+                time.sleep(delay)
+                delay = min(delay * 2, 120)
+                continue
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace")) if raw else None
+            except ValueError:
+                payload = None
+            return status, payload
+        raise AtomicDBError("AtomicDB did not answer")
+
+    @staticmethod
+    def _message(payload, status):
+        if isinstance(payload, dict):
+            for k in ("error", "detail", "message"):
+                if payload.get(k):
+                    return str(payload[k])
+        return f"HTTP {status}"
+
+    def query(self, fen):
+        """The position row, or None if AtomicDB's tree doesn't have the position yet."""
+        status, payload = self._call("/atomicdb/api/query", params={"fen": fen})
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(payload, dict):
+            raise AtomicDBError(f"query failed: {self._message(payload, status)}")
+        return payload
+
+    def request(self, fen):
+        status, payload = self._call("/atomicdb/api/request", data={"fen": fen, **self._creds()})
+        if status in (401, 403):
+            raise AtomicDBAuthError(self._message(payload, status))
+        if not 200 <= status < 300:
+            raise AtomicDBError(f"request refused: {self._message(payload, status)}")
+        return payload if isinstance(payload, dict) else {}
+
+    def my_queue(self):
+        """{position key: task} for your PENDING and LEASED requests."""
+        out, page, pages = {}, 1, 1
+        while page <= pages:
+            status, payload = self._call("/atomicdb/api/my-queue/", data={**self._creds(), "page": page})
+            if status in (401, 403):
+                raise AtomicDBAuthError(self._message(payload, status))
+            if status != 200 or not isinstance(payload, dict):
+                raise AtomicDBError(f"my-queue failed: {self._message(payload, status)}")
+            for t in payload.get("tasks") or []:
+                if t.get("fen"):
+                    out[pos_key(t["fen"])] = t
+            pages = int(payload.get("total_pages") or 1)
+            self.queue_cap = int(payload.get("max_queue_tasks") or 10000)
+            self.account = payload.get("account") or self.username
+            page += 1
+        return out
+
+    def cancel(self, task_id):
+        status, payload = self._call(f"/atomicdb/api/queue-cancel/{int(task_id)}/", data=self._creds())
+        return 200 <= status < 300
+
+
+# Windows Credential Manager, so "remember me" never writes the password to a plain file.
+def cred_save(username, password):
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CREDENTIAL(ctypes.Structure):
+            _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                        ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                        ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                        ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                        ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                        ("UserName", wintypes.LPWSTR)]
+        blob = password.encode("utf-16-le")
+        buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob) if blob else None
+        c = CREDENTIAL()
+        c.Type = 1                    # CRED_TYPE_GENERIC
+        c.TargetName = CRED_TARGET
+        c.CredentialBlobSize = len(blob)
+        c.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)) if buf else None
+        c.Persist = 2                 # CRED_PERSIST_LOCAL_MACHINE
+        c.UserName = username
+        return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(c), 0))
+    except Exception:
+        return False
+
+
+def cred_load():
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CREDENTIAL(ctypes.Structure):
+            _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                        ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                        ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                        ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                        ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                        ("UserName", wintypes.LPWSTR)]
+        p = ctypes.POINTER(CREDENTIAL)()
+        if not ctypes.windll.advapi32.CredReadW(CRED_TARGET, 1, 0, ctypes.byref(p)):
+            return None
+        try:
+            c = p.contents
+            pw = ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize).decode("utf-16-le") \
+                if c.CredentialBlobSize else ""
+            return c.UserName or "", pw
+        finally:
+            ctypes.windll.advapi32.CredFree(p)
+    except Exception:
+        return None
+
+
+def cred_delete():
+    if IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.advapi32.CredDeleteW(CRED_TARGET, 1, 0)
+        except Exception:
+            pass
+
+
+class ShareJob(threading.Thread):
+    """Shares one proof with AtomicDB, a little at a time, until AtomicDB has re-solved its root.
+
+    Two ways to go about it:
+      top-down (the default): queue the starting position, and only where AtomicDB can't solve a
+        position queue the proof's next positions below it. It waits for each answer before going
+        deeper, but whenever AtomicDB finds a shorter win than the proof, the whole subtree is skipped.
+      bottom-up: queue the highest positions of each line within mate in `reach` (the kind
+        AtomicDB's workers solve on their own) all at once and work upwards: faster, but it pays
+        for every line of the proof, including ones AtomicDB could have cut short.
+
+    AtomicDB's workers prove every position themselves; the proof only tells them where to look.
+    Each round it:
+      1. reads your queue (one call) to see which requests are still waiting;
+      2. walks the proof from the root, asking AtomicDB about each position it needs to (one query
+         also gives the status of every move from there), and stops at anything AtomicDB has solved;
+      3. queues the highest unsolved positions the proof says are mate in <= `reach` - the kind
+         AtomicDB's workers find on their own - but holds back short defences (mate in <= LIGHT):
+         once a position's long defences are solved, the position itself is queued, and AtomicDB's
+         analysis of it usually covers the short ones; only those it doesn't are queued one by one;
+      4. once everything below a position is solved, AtomicDB backs it up itself; if it doesn't,
+         the position is queued once, and as a last resort the few moves the proof skips (those
+         that lose at once) are queued;
+      5. a queued position that comes back unsolved is never asked for again (that would buy a
+         deeper, costlier search): its moves from the proof are tried instead, one move shorter.
+    Its state is saved after every round, so a share can stop and resume at any time.
+    """
+
+    LIGHT = 4
+
+    NODES_PER_REQUEST = 128_000_000   # AtomicDB's first rung
+    NPS = 3_700_000                    # a worker's speed, as AtomicDB's own analyses report it
+
+    def __init__(self, out_q, client, proof_path, pgn_path, reach=12, max_waiting=100, poll=60,
+                 dry_run=False, mode="top"):
+        super().__init__(daemon=True)
+        self.q, self.client = out_q, client
+        self.proof_path, self.pgn_path = proof_path, pgn_path
+        self.reach, self.max_waiting, self.poll, self.dry_run = reach, max_waiting, poll, dry_run
+        self.mode = mode if mode in ("top", "bottom") else "top"
+        self.grace = max(30.0, poll * 0.75)  # after an analysis lands, time for AtomicDB to back it up
+        self.min_age = 30.0                  # a request younger than this may not show in the queue yet
+        self.samples = []
+        self.stop_event, self.poke = threading.Event(), threading.Event()
+        os.makedirs(SHARES_DIR, exist_ok=True)
+        self.state_path = os.path.join(SHARES_DIR, os.path.basename(proof_path) + ".json")
+        self.state = self._load()
+
+    # ---- state
+    def _load(self):
+        s = load_json(self.state_path, {}) if os.path.isfile(self.state_path) else {}
+        s.setdefault("proof", self.proof_path)
+        s.setdefault("solved", [])
+        s.setdefault("requested", {})    # key -> {"t", "fen", "kind", "done_t"}
+        s.setdefault("split", [])
+        s.setdefault("conflict", {})
+        s.setdefault("sent", 0)
+        s.setdefault("rounds", 0)
+        s.setdefault("finished", False)
+        s.setdefault("light_ok", [])     # positions whose short defences may now be queued one by one
+        self.solved, self.split = set(s["solved"]), set(s["split"])
+        self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
+        self.dirty = set()       # keys to ask about again next round (something below them changed)
+        return s
+
+    def save(self):
+        s = self.state
+        s["solved"], s["split"] = sorted(self.solved), sorted(self.split)
+        s["reach"], s["mode"] = self.reach, self.mode
+        s["updated"] = time.time()
+        save_json(self.state_path, s)
+
+    def emit(self, **kw):
+        self.q.put(("share", kw))
+
+    def log(self, text):
+        self.emit(log=text)
+
+    def stop(self):
+        self.stop_event.set()
+        self.poke.set()
+
+    # ---- main loop
+    def run(self):
+        try:
+            self.tree = LazyProof(self.pgn_path, self.proof_path)
+            self.att = self.tree.attacker
+            self.win = "WHITE_WIN" if self.att else "BLACK_WIN"
+            self.loss = "BLACK_WIN" if self.att else "WHITE_WIN"
+            self.emit(phase="planning")
+            self._plan()
+            while not self.stop_event.is_set():
+                self._round()
+                self.save()
+                self.emit(progress=self._progress())
+                if self.state["finished"]:
+                    self.emit(phase="done")
+                    return
+                if self.dry_run:
+                    self.emit(phase="previewed")
+                    return
+                self.emit(phase="waiting", next_round=time.time() + self.poll)
+                self.poke.wait(self.poll)
+                self.poke.clear()
+            self.emit(phase="stopped")
+        except AtomicDBAuthError as e:
+            self.save()
+            self.emit(phase="error", error=f"AtomicDB refused the sign-in ({e}). Sign in again and resume.")
+        except Exception as e:  # noqa
+            self.save()
+            self.emit(phase="error", error=str(e))
+        finally:
+            try:
+                self.tree.close()
+            except Exception:
+                pass
+
+    def _plan(self):
+        """Count the positions the share needs: every proof position down to the ones of mate in
+        <= reach (whose own subtrees AtomicDB's workers search by themselves)."""
+        self.weight = {}
+        order, stack = [], [self.tree.root]
+        while stack:
+            n = stack.pop()
+            order.append(n)
+            if n.value > self.reach:
+                stack.extend(n.children)
+        depth = {id(self.tree.root): 1}
+        for n in order:
+            if n.value > self.reach:
+                for c in n.children:
+                    depth[id(c)] = depth[id(n)] + 1
+        self.levels = max(depth.values())
+        for n in reversed(order):
+            self.weight[id(n)] = 1 + (sum(self.weight[id(c)] for c in n.children) if n.value > self.reach else 0)
+        self.total = self.weight[id(self.tree.root)]
+        self.emit(plan=self.total, length=self.tree.length)
+
+    def _progress(self):
+        done, stack = 0, [self.tree.root]
+        while stack:
+            n = stack.pop()
+            if pos_key(n.fen) in self.solved:
+                done += self.weight.get(id(n), 1)
+            elif n.value > self.reach or pos_key(n.fen) in self.split:
+                stack.extend(c for c in n.children if id(c) in self.weight)
+        req = self.state["requested"]
+        now = time.time()
+        self.samples = [(t, d) for t, d in self.samples if now - t < 3 * 3600] + [(now, done)]
+        eta = None
+        t0, d0 = self.samples[0]
+        if now - t0 >= 600 and done > d0:  # the pace over the last few hours, once there is some
+            eta = (self.total - done) / ((done - d0) / (now - t0))
+        return {"done": done, "total": self.total, "waiting": len(self.pending), "sent": self.state["sent"],
+                "eta": eta, "mode": self.mode,
+                "deferred": self.deferred, "conflicts": len(self.state["conflict"]),
+                "root": self.root_status, "queries": self.client.calls,
+                "asked": sum(1 for r in req.values() if not r.get("done_t"))}
+
+    def _round(self):
+        self.state["rounds"] += 1
+        self.emit(phase="checking")
+        self.pending = {} if self.dry_run or not self.client.username else self.client.my_queue()
+        now = time.time()
+        for k, r in self.state["requested"].items():  # requests no longer in the queue have been analysed
+            if not r.get("done_t") and k not in self.pending and now - r["t"] > self.min_age:
+                r["done_t"] = now
+                self.dirty.add(k)
+        self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
+        self.deferred_parents, self.absent, self.to_send_keys = set(), set(), set()
+        self.root_status = self._visit(self.tree.root, None)
+        self.dirty = self.dirty_next
+        if self.splits_now:
+            self.log(f"AtomicDB couldn't solve {self.splits_now} position{'s' if self.splits_now != 1 else ''} "
+                     "on its own yet; sending the proof's next positions below "
+                     f"{'them' if self.splits_now != 1 else 'it'}.")
+        if self.root_status == "solved":
+            self.state["finished"] = True
+            self.log("AtomicDB has re-solved the starting position. The share is complete.")
+            return
+        room = self.max_waiting - len(self.pending)
+        self.to_send.sort(key=lambda x: x[2])  # shortest wins first: they unblock their branches soonest
+        if self.dry_run:
+            self.emit(preview=self._estimate())
+            return
+        sent = 0
+        for key, fen, value, kind in self.to_send[:max(0, room)]:
+            if self.stop_event.is_set():
+                break
+            self.client.request(fen)
+            self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
+            self.state["sent"] += 1
+            self.pending[key] = {"fen": fen}
+            sent += 1
+        if sent:
+            more = len(self.to_send) - sent
+            self.log(f"Queued {sent} position{'s' if sent != 1 else ''}"
+                     + (f" ({more} more once there's room)." if more else "."))
+
+    def _query(self, node):
+        """AtomicDB's row for a position: asked again only when something below it changed, when a
+        request for it finished, or every 30 rounds (others may have solved it meanwhile).  Below a
+        position AtomicDB doesn't have at all, nothing is looked up: it won't have those either."""
+        k, rnd = pos_key(node.fen), self.state["rounds"]
+        if node.parent is not None and pos_key(node.parent.fen) in self.absent and k not in self.dirty:
+            self.absent.add(k)
+            return None
+        cached = self.rows.get(k)
+        if cached is None or k in self.dirty or rnd - cached[1] >= 30:
+            cached = (self.client.query(node.fen), rnd)
+            self.rows[k] = cached
+        if cached[0] is None:
+            self.absent.add(k)
+        return cached[0]
+
+    def _schedule(self, node, kind, fen=None, value=None):
+        """Add a position to this round's requests - never one already asked for, waiting, or listed."""
+        fen = fen or node.fen
+        k = pos_key(fen)
+        if k in self.state["requested"] or k in self.pending or k in self.to_send_keys or k in self.solved:
+            return
+        self.to_send_keys.add(k)
+        self.to_send.append((k, fen, node.value if value is None else value, kind))
+
+    def _visit(self, node, parent_row):
+        k = pos_key(node.fen)
+        if k in self.solved:
+            return "solved"
+        if k in self.state["conflict"]:
+            return "conflict"
+        if k in self.pending:
+            return "waiting"
+        row = self._query(node)
+        status = (row or {}).get("status") or "UNKNOWN"
+        if status == self.win:
+            self.solved.add(k)
+            if node.parent is not None:
+                self.dirty_next.add(pos_key(node.parent.fen))
+            return "solved"
+        if status not in ("UNKNOWN", self.win):
+            self.state["conflict"][k] = status
+            self.log(f"AtomicDB disagrees with the proof here: {status} at {node.fen}")
+            return "conflict"
+        req = self.state["requested"].get(k)
+        limit = self.reach if self.mode == "bottom" else 10 ** 6
+        if node.value <= limit and k not in self.split:
+            if req is None:
+                if self._held_back(node):
+                    self.deferred += 1  # a short defence: its parent's analysis will likely cover it
+                    self.deferred_parents.add(pos_key(node.parent.fen))
+                    return "open"
+                self._schedule(node, "position")
+                return "open"
+            if time.time() - req.get("done_t", time.time()) < self.grace:
+                return "open"  # just analysed: give AtomicDB a moment to back the result up
+            self.split.add(k)  # analysed and still open: never ask again, try its moves instead
+            if k not in self.state["light_ok"]:
+                self.state["light_ok"].append(k)  # it has been analysed: short defences may follow
+            self.splits_now += 1
+        # look below: the row's move list says which of the proof's moves are already solved
+        moves = {m.get("uci"): m for m in (row or {}).get("moves") or []}
+        results = []
+        for c in node.children:
+            m = moves.get(c.move.uci())
+            if m and m.get("status") == self.win:
+                ck = pos_key(c.fen)
+                if ck not in self.solved:
+                    self.solved.add(ck)
+                    self.dirty_next.add(k)
+                results.append("solved")
+            else:
+                results.append(self._visit(c, row))
+        heavy = [r for c, r in zip(node.children, results) if c.value > self.LIGHT]
+        light_open = any(r != "solved" for c, r in zip(node.children, results) if c.value <= self.LIGHT)
+        if light_open and heavy and all(r == "solved" for r in heavy) and k not in self.state["light_ok"]:
+            # the long defences are solved: ask AtomicDB about this position itself, which covers the short ones
+            if req is None:
+                self._schedule(node, "parent")
+            elif req.get("done_t") and time.time() - req["done_t"] > self.grace:
+                self.state["light_ok"].append(k)  # it didn't: queue the short ones that are still open
+                self.dirty_next.add(k)
+        if results and all(r == "solved" for r in results):
+            self.dirty_next.add(k)
+            # everything below is solved; AtomicDB normally backs the position up by itself
+            if req is None:
+                wait = self.state.setdefault("backing", {})
+                wait[k] = wait.get(k, 0) + 1
+                if wait[k] >= 2:
+                    self._schedule(node, "backing")
+            elif req.get("done_t") and time.time() - req["done_t"] > self.grace:
+                self._queue_missing(node, row, moves)
+        return "open"
+
+    def _estimate(self):
+        """What sharing would take, for both ways of going about it (shown before you start)."""
+        secs = self.NODES_PER_REQUEST / self.NPS
+        bottom_now = len(self.to_send) if self.mode == "bottom" else None
+        # bottom-up: the highest positions within reach, one parent request per position whose short
+        # defences are held back, and the short defences themselves only if that doesn't cover them
+        if self.mode != "bottom":
+            saved = self.mode
+            self.mode = "bottom"
+            self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
+            self.deferred_parents, self.to_send_keys = set(), set()
+            self._visit(self.tree.root, None)
+            bottom_now = len(self.to_send)
+            self.mode = saved
+        lo = bottom_now + len(self.deferred_parents)
+        hi = lo + self.deferred
+        return {"root": self.root_status, "levels": self.levels, "total": self.total,
+                "bottom": {"now": bottom_now, "low": lo, "high": hi,
+                           "worker_hours": (lo * secs / 3600, hi * secs / 3600)},
+                "top": {"now": 0 if self.root_status == "solved" else 1, "high": self.total + self.deferred,
+                        "levels": self.levels, "worker_hours": (secs / 3600, (self.total + self.deferred) * secs / 3600)},
+                "seconds_per_request": secs}
+
+    def _held_back(self, node):
+        """A short defence waits until its parent has been analysed (that often settles it)."""
+        p = node.parent
+        if p is None or node.value > self.LIGHT or node.turn_before == self.att:
+            return False
+        return pos_key(p.fen) not in self.state["light_ok"]
+
+    def _queue_missing(self, node, row, moves):
+        """Last resort for a position whose proof moves are all solved: the defences the proof
+        leaves out (they lose at once) may be all AtomicDB still lacks."""
+        b = chess.variant.AtomicBoard(node.fen)
+        if b.turn == self.att:
+            return
+        proof_moves = {c.move for c in node.children}
+        for mv in b.legal_moves:
+            if mv in proof_moves:
+                continue
+            m = moves.get(mv.uci())
+            if m and m.get("status") == self.win:
+                continue
+            b.push(mv)
+            fen = b.fen()
+            b.pop()
+            self._schedule(node, "missing", fen=fen, value=1)
+
+
+
 # -------------------------------------------------------------------------- app
 
 def windows_prefers_dark():
@@ -1319,8 +1853,24 @@ class App:
         self.v_summary = tk.StringVar(value="")
         self.v_game_status = tk.StringVar(value="")
         self.v_settings_open = tk.BooleanVar(value=bool(s.get("settings_open", True)))
+        # AtomicDB sharing
+        self.v_adb_account, self.v_share_title = tk.StringVar(), tk.StringVar()
+        self.v_share_counts, self.v_share_phase = tk.StringVar(), tk.StringVar()
+        self.v_adb_reach = tk.StringVar(value=str(s.get("adb_reach", 12)))
+        self.v_adb_max = tk.StringVar(value=str(s.get("adb_max", 100)))
+        self.v_adb_poll = tk.StringVar(value=str(s.get("adb_poll", 60)))
+        self.v_adb_mode = tk.StringVar(value=s.get("adb_mode", "top"))
+        self._share_estimate, self._start_after_preview = None, False
+        self.share_q, self.share_job = queue.Queue(), None
+        self.share_proof = s.get("share_proof") if s.get("share_proof") and os.path.isfile(s["share_proof"]) else None
+        saved = cred_load()
+        self.adb_user, self.adb_pass = (saved if saved and saved[0] else (None, None))
+        self.adb_remembered = bool(saved and saved[0])
 
         self._build()
+        self._adb_refresh_account()
+        self._share_show_saved()
+        self._share_mode_changed()
         self.apply_theme()
         self.refresh_position()
         if s.get("proof") and os.path.isfile(s["proof"]):
@@ -1789,15 +2339,17 @@ class App:
         ttk.Label(pp, textvariable=self.v_proof_title, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=8)
         addb = ttk.Button(pp, text="+ Add line to my moves", command=self.proof_to_game)
         addb.grid(row=0, column=2, sticky="e")
+        shb = ttk.Button(pp, text="\u21EA  Share with AtomicDB", command=self.share_current_proof)
+        shb.grid(row=0, column=4, sticky="e", padx=(6, 0))
         Tooltip(addb, "Copy the moves from the start of the proof to here into your move list.")
-        ttk.Button(pp, text="✕  Close", command=self.close_proof).grid(row=0, column=3, sticky="e", padx=(6, 0))
+        ttk.Button(pp, text="✕  Close", command=self.close_proof).grid(row=0, column=5, sticky="e", padx=(6, 0))
         box, self.proof_path_txt = self._text_box(pp, 2, font=(UI_FONT, 11))
-        box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(6, 0))
         self.proof_path_txt.configure(cursor="arrow", padx=4, pady=2, spacing1=2, spacing3=2)
         self.proof_path_txt.tag_bind("mv", "<Button-1>",
                                      lambda e: self._proof_click(e, self.proof_path_txt, "_ptag_nodes"))
         box, self.proof_opts_txt = self._text_box(pp, 4 if compact else 6, font=(UI_FONT, 11))
-        box.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(6, 0))
         self.proof_opts_txt.configure(cursor="arrow", padx=4, pady=2, spacing1=3, spacing3=3)
         for tg in ("opt", "val"):
             self.proof_opts_txt.tag_bind(tg, "<Button-1>",
@@ -1838,6 +2390,9 @@ class App:
         self.btn_board = ttk.Button(pb, text="♞  Explore on board", style="Accent.TButton",
                                     command=self.explore_on_board)
         self.btn_board.pack(side="left", padx=(0, 6))
+        b = ttk.Button(pb, text="\u21EA  Share with AtomicDB", command=self.share_current_proof)
+        b.pack(side="left", padx=(0, 6))
+        Tooltip(b, "Help AtomicDB re-solve this proof's position: it is told which lines to look at, a few at a time.")
         self.btn_pgn = ttk.Button(pb, text="Export PGN...", command=self.export_pgn)
         self.btn_pgn.pack(side="left")
         mvf = ttk.Frame(tab_pf)
@@ -1914,6 +2469,82 @@ class App:
         help_lbl = ttk.Label(tab_s, text="ⓘ  How to use", style="Hint.TLabel", cursor="question_arrow")
         help_lbl.grid(row=4, column=0, sticky="w", pady=(8, 0))
         Tooltip(help_lbl, help_txt)
+
+        # AtomicDB tab: share proofs so AtomicDB's workers re-solve them
+        tab_a = self.tab_adb = ttk.Frame(nb, padding=10)
+        nb.add(tab_a, text="  AtomicDB  ")
+        tab_a.columnconfigure(0, weight=1)
+        tab_a.rowconfigure(5, weight=1)
+        acc = ttk.Frame(tab_a)
+        acc.grid(row=0, column=0, sticky="ew")
+        acc.columnconfigure(1, weight=1)
+        ttk.Label(acc, text="Account", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(acc, textvariable=self.v_adb_account, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        self.btn_signin = ttk.Button(acc, text="Sign in...", command=self.adb_sign_in_dialog)
+        self.btn_signin.grid(row=0, column=2, sticky="e")
+
+        sh = ttk.Frame(tab_a)
+        sh.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        sh.columnconfigure(1, weight=1)
+        ttk.Label(sh, text="Sharing", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(sh, textvariable=self.v_share_title, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
+        self.share_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        ttk.Label(sh, textvariable=self.v_share_counts, style="Stat.TLabel").grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Label(sh, textvariable=self.v_share_phase, style="Stat.TLabel", font=(MONO_FONT, 9)).grid(
+            row=3, column=0, columnspan=2, sticky="w")
+
+        bt = ttk.Frame(tab_a)
+        bt.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self.btn_share_preview = ttk.Button(bt, text="Preview", command=lambda: self.share_start(preview=True))
+        self.btn_share_preview.pack(side="left")
+        Tooltip(self.btn_share_preview, "Look the proof up in AtomicDB and show what sharing would queue.\n"
+                                        "Only reads from AtomicDB: nothing is queued.")
+        self.btn_share_start = ttk.Button(bt, text="▶  Start sharing", style="Accent.TButton",
+                                          command=lambda: self.share_start(preview=False))
+        self.btn_share_start.pack(side="left", padx=6)
+        self.btn_share_pause = ttk.Button(bt, text="⏸  Pause", command=self.share_pause)
+        self.btn_share_pause.pack(side="left")
+        self.btn_share_withdraw = ttk.Button(bt, text="Withdraw waiting requests", command=self.share_withdraw)
+        self.btn_share_withdraw.pack(side="left", padx=6)
+        Tooltip(self.btn_share_withdraw, "Cancel this share's requests that AtomicDB hasn't started yet.")
+        ttk.Button(bt, text="Use the current proof", command=self.share_use_current).pack(side="right")
+
+        md = ttk.Frame(tab_a)
+        md.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(md, text="How to share").pack(side="left", padx=(0, 8))
+        for value, label, tip in (
+                ("top", "Top-down (lighter on AtomicDB)",
+                 "Queue the starting position first; go deeper only where AtomicDB can't solve a position.\n"
+                 "Slower - it waits for each answer - but whenever AtomicDB finds a shorter win than the\n"
+                 "proof, everything below it is skipped. Usually the most efficient use of AtomicDB's workers."),
+                ("bottom", "Bottom-up (faster)",
+                 "Queue the highest positions of every line within the mate distance below, all at once, and\n"
+                 "work upwards. Faster, but it pays for every line of the proof. Good for small proofs.")):
+            rb = ttk.Radiobutton(md, text=label, value=value, variable=self.v_adb_mode,
+                                 command=self._share_mode_changed)
+            rb.pack(side="left", padx=(0, 12))
+            Tooltip(rb, tip)
+        st = ttk.Frame(tab_a)
+        st.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        for i, (label, var, lo, hi, tip) in enumerate((
+                ("Bottom-up starts at mate in", self.v_adb_reach, 2, 30,
+                 "AtomicDB's workers usually find wins up to about mate in 10-20 on their own.\n"
+                 "Higher sends fewer, harder requests; lower sends more, easier ones."),
+                ("Most waiting at once", self.v_adb_max, 1, 5000,
+                 "How many of this share's requests may wait in AtomicDB's queue at the same time."),
+                ("Check every (s)", self.v_adb_poll, 15, 3600,
+                 "How often to look at your queue and at positions whose requests finished."))):
+            lab = ttk.Label(st, text=label)
+            lab.grid(row=0, column=2 * i, sticky="w", padx=(0 if i == 0 else 14, 4))
+            sp = ttk.Spinbox(st, textvariable=var, from_=lo, to=hi, width=6)
+            sp.grid(row=0, column=2 * i + 1, sticky="w")
+            Tooltip(lab, tip)
+            Tooltip(sp, tip)
+            if i == 0:
+                self.sp_adb_reach = sp
+        box, self.share_log = self._text_box(tab_a, 3)
+        box.grid(row=5, column=0, sticky="nsew", pady=(10, 0))
 
     def _field(self, parent, row, col, label, var, width, step, tip, last=False):
         pady = (8, 0)
@@ -2760,6 +3391,13 @@ class App:
         elif tag == "pgnload":
             self._pgn_loaded(rc)
             return
+        elif tag == "sharepgn":
+            if rc == 0 and os.path.isfile(self._share_args[4]):
+                self._share_launch()
+            else:
+                msg = (err or out or f"provari exited with code {rc}").strip().splitlines()[-1]
+                self.v_share_phase.set("Couldn't read the proof: " + msg)
+            return
         elif tag == "pgn":
             if rc == 0 and os.path.isfile(getattr(self, "pending_pgn", "")):
                 self.write_log(f"PGN written to {self.pending_pgn}", "good")
@@ -2779,7 +3417,7 @@ class App:
         self.run_budget = budget
         self.last_status = ""
         if tag == "prove":
-            keep_awake(True)
+            self._awake("search", True)
         self.progress.configure(mode="determinate" if budget else "indeterminate", value=0)
         if not budget:
             self.progress.start(15)
@@ -3081,6 +3719,11 @@ class App:
             pass
         try:
             while True:
+                self._share_event(self.share_q.get_nowait()[1])
+        except queue.Empty:
+            pass
+        try:
+            while True:
                 msg = self.aux.q.get_nowait()
                 if msg[0] == "line":
                     (self.aux_out if msg[1] == "out" else self.aux_err).append(msg[2])
@@ -3105,7 +3748,7 @@ class App:
     def _finished(self, tag, rc):
         stopped = self.runner.stopped
         self.runner.proc = None
-        keep_awake(False)
+        self._awake("search", False)
         self.progress.stop()
         self.progress.configure(mode="determinate", value=0 if stopped else 1000)
         self._busy(False)
@@ -3291,7 +3934,11 @@ class App:
              "shorten": self.v_shorten.get(), "unlimited": self.v_unlimited.get(), "use_tb": self.v_use_tb.get(), "tb": self.v_tb.get(),
              "fen": self.v_fen.get(), "proof": self.current_proof or "", "auto": self.v_auto.get(),
              "theme": self.v_theme.get(), "board_theme": self.v_board_theme.get(),
-             "settings_open": self.v_settings_open.get(), "layout_version": 4}
+             "settings_open": self.v_settings_open.get(), "layout_version": 4,
+             "adb_reach": self.v_adb_reach.get(), "adb_max": self.v_adb_max.get(), "adb_poll": self.v_adb_poll.get(),
+             "adb_mode": self.v_adb_mode.get(),
+             "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
+             **({"atomicdb_url": self.settings["atomicdb_url"]} if self.settings.get("atomicdb_url") else {})}
         try:
             if self.root.state() == "normal":
                 s["geometry"] = self.root.geometry()
@@ -3302,12 +3949,352 @@ class App:
         self.settings = s
         save_json(SETTINGS_FILE, s)
 
+    # ---------------- AtomicDB: account and sharing
+    def _awake(self, reason, on):
+        """Keep Windows awake while a search or a share is running."""
+        reasons = self.__dict__.setdefault("_awake_reasons", set())
+        (reasons.add if on else reasons.discard)(reason)
+        keep_awake(bool(reasons))
+
+    def _adb_client(self):
+        return AtomicDBClient(self.settings.get("atomicdb_url") or ATOMICDB_URL,
+                              self.adb_user or "", self.adb_pass or "")
+
+    def _adb_refresh_account(self):
+        if self.adb_user and self.adb_pass:
+            self.v_adb_account.set(f"Signed in as {self.adb_user}" + ("  (remembered)" if self.adb_remembered else ""))
+            self.btn_signin.configure(text="Sign out", command=self.adb_sign_out)
+        else:
+            self.v_adb_account.set("Not signed in - sign in so your requests count for your account.")
+            self.btn_signin.configure(text="Sign in...", command=self.adb_sign_in_dialog)
+
+    def adb_sign_out(self):
+        self.adb_user = self.adb_pass = None
+        self.adb_remembered = False
+        cred_delete()
+        self._adb_refresh_account()
+
+    def adb_sign_in_dialog(self):
+        p = self.pal
+        d = tk.Toplevel(self.root)
+        d.title("Sign in to AtomicDB")
+        d.transient(self.root)
+        d.configure(bg=p["bg"])
+        d.resizable(False, False)
+        f = ttk.Frame(d, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Sign in to AtomicDB", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(f, text="Use your AtomicDB (OpenBench) username and password.\n"
+                          "They are sent only to AtomicDB, with each request.",
+                  style="Stat.TLabel", justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
+        u, pw, rem = tk.StringVar(value=self.settings.get("adb_user", "")), tk.StringVar(), tk.BooleanVar(value=IS_WIN)
+        ttk.Label(f, text="Username").grid(row=2, column=0, sticky="w")
+        eu = ttk.Entry(f, textvariable=u, width=28)
+        eu.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(f, text="Password").grid(row=3, column=0, sticky="w")
+        ep = ttk.Entry(f, textvariable=pw, show="•", width=28)
+        ep.grid(row=3, column=1, sticky="ew", pady=2)
+        cb = ttk.Checkbutton(f, text="Remember me (stored in Windows Credential Manager)", variable=rem)
+        cb.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        if not IS_WIN:
+            cb.state(["disabled"])
+            rem.set(False)
+        msg = tk.StringVar()
+        ttk.Label(f, textvariable=msg, style="Stat.TLabel", wraplength=320).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        bf = ttk.Frame(f)
+        bf.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
+
+        def done(ok, text, user, password):
+            if not d.winfo_exists():
+                return
+            if not ok:
+                msg.set(text)
+                go.state(["!disabled"])
+                return
+            self.adb_user, self.adb_pass = user, password
+            self.adb_remembered = bool(rem.get()) and cred_save(user, password)
+            if not rem.get():
+                cred_delete()
+            self.settings["adb_user"] = user
+            self.save_settings()
+            self._adb_refresh_account()
+            d.destroy()
+
+        def sign_in(*_):
+            user, password = u.get().strip(), pw.get()
+            if not user or not password:
+                msg.set("Enter your username and password.")
+                return
+            go.state(["disabled"])
+            msg.set("Checking with AtomicDB...")
+
+            def check():
+                try:
+                    AtomicDBClient(self.settings.get("atomicdb_url") or ATOMICDB_URL, user, password).my_queue()
+                    res = (True, "", user, password)
+                except AtomicDBAuthError:
+                    res = (False, "AtomicDB didn't accept that username and password.", user, password)
+                except AtomicDBError as e:
+                    res = (False, f"Couldn't check the sign-in: {e}", user, password)
+                self.root.after(0, lambda: done(*res))
+            threading.Thread(target=check, daemon=True).start()
+
+        go = ttk.Button(bf, text="Sign in", style="Accent.TButton", command=sign_in)
+        go.pack(side="right")
+        ttk.Button(bf, text="Cancel", command=d.destroy).pack(side="right", padx=6)
+        ep.bind("<Return>", sign_in)
+        (ep if u.get() else eu).focus_set()
+        d.grab_set()
+
+    def _share_mode_changed(self):
+        self.sp_adb_reach.state(["disabled"] if self.v_adb_mode.get() == "top" else ["!disabled"])
+
+    @staticmethod
+    def _hours(h):
+        if h < 1 / 60:
+            return "under a minute"
+        if h < 1:
+            return f"about {h * 60:.0f} min"
+        return f"about {h:.1f} h" if h < 10 else f"about {h:.0f} h"
+
+    def _estimate_text(self, est, mode):
+        if est["root"] == "solved":
+            return "AtomicDB has already solved this position - there is nothing to share."
+        if mode == "top":
+            t = est["top"]
+            w0, w1 = self._hours(t["worker_hours"][0]), self._hours(t["worker_hours"][1])
+            if t["high"] <= 1:
+                return (f"Top-down: 1 request (the starting position, {w0} of worker time). If AtomicDB can't "
+                        "solve it alone, the proof's next positions follow.")
+            return (f"Top-down: 1 request now (the starting position). It goes deeper only where AtomicDB can't "
+                    f"solve a position: between 1 and about {t['high']:,} requests in all, depending on how much "
+                    f"AtomicDB solves by itself ({w0} to {w1} of worker time). It waits for each answer before "
+                    f"going deeper: up to {t['levels']} round{'s' if t['levels'] != 1 else ''} through "
+                    "AtomicDB's queue.")
+        b = est["bottom"]
+        span = f"{b['low']:,}" if b["low"] == b["high"] else f"{b['low']:,} to {b['high']:,}"
+        return (f"Bottom-up: {b['now']:,} request{'s' if b['now'] != 1 else ''} now, about {span} in all "
+                f"({self._hours(b['worker_hours'][0])}"
+                + (f" to {self._hours(b['worker_hours'][1])}" if b["high"] != b["low"] else "")
+                + " of worker time). It goes as fast as AtomicDB's queue allows.")
+
+    def share_use_current(self):
+        if not self.current_proof or not os.path.isfile(self.current_proof):
+            if not self.open_proof():
+                return
+        if self.share_job and self.share_job.is_alive():
+            if self.share_proof == self.current_proof:
+                return
+            if not messagebox.askyesno(APP_NAME, "Another proof is being shared. Pause it and switch to this one?\n"
+                                                 "(It can be resumed later from where it stopped.)"):
+                return
+            self.share_pause()
+        self.share_proof = self.current_proof
+        self.settings["share_proof"] = self.share_proof
+        self.save_settings()
+        self._share_show_saved()
+
+    def share_current_proof(self):
+        """The Share buttons: pick the current proof and preview what sharing it would do."""
+        self.nb.select(self.tab_adb)
+        self.share_use_current()
+        if self.share_proof and not (self.share_job and self.share_job.is_alive()):
+            self.share_start(preview=True)
+
+    def _share_state_path(self, proof):
+        return os.path.join(SHARES_DIR, os.path.basename(proof) + ".json")
+
+    def _share_show_saved(self):
+        """Show where a share stands from its saved state (before or between runs)."""
+        if not self.share_proof:
+            self.v_share_title.set("No proof chosen - use a Share button, or 'Use the current proof'.")
+            return
+        name = os.path.basename(self.share_proof)
+        st = load_json(self._share_state_path(self.share_proof), None)
+        self.v_share_title.set(name)
+        if not st:
+            self.v_share_phase.set("Not shared yet. Preview first to see what it would send.")
+            self.v_share_counts.set("")
+            self.share_bar.configure(value=0)
+        elif st.get("finished"):
+            self.v_share_phase.set("✔ Done: AtomicDB has re-solved this proof's starting position.")
+            self.share_bar.configure(maximum=1, value=1)
+        else:
+            self.v_share_phase.set(f"Paused - {st.get('sent', 0)} requests sent so far. Press Start sharing to resume.")
+        self._share_buttons()
+
+    def _share_buttons(self):
+        running = bool(self.share_job and self.share_job.is_alive())
+        have = bool(self.share_proof)
+        self.btn_share_preview.state(["!disabled"] if have and not running else ["disabled"])
+        self.btn_share_start.state(["!disabled"] if have and not running else ["disabled"])
+        self.btn_share_pause.state(["!disabled"] if running else ["disabled"])
+        self.btn_share_withdraw.state(["!disabled"] if have and self.adb_user else ["disabled"])
+
+    def share_start(self, preview=False):
+        if not self.share_proof or not os.path.isfile(self.share_proof):
+            self.share_use_current()
+            if not self.share_proof:
+                return
+        if self.share_job and self.share_job.is_alive():
+            return
+        if not preview and not (self.adb_user and self.adb_pass):
+            self.adb_sign_in_dialog()
+            return
+        try:
+            reach = int(self.v_adb_reach.get())
+            most = int(self.v_adb_max.get())
+            poll = max(15, int(self.v_adb_poll.get()))
+        except ValueError:
+            messagebox.showwarning(APP_NAME, "The sharing settings must be whole numbers.")
+            return
+        st = load_json(self._share_state_path(self.share_proof), {})
+        if st.get("reach") and st.get("reach") != reach and st.get("sent"):
+            reach = st["reach"]  # keep a running share consistent with what it already asked for
+            self.v_adb_reach.set(str(reach))
+        mode = self.v_adb_mode.get()
+        key = (self.share_proof, mode, reach)
+        if not preview and getattr(self, "_confirmed_for", None) != key:
+            # show what it would take, and ask, before anything is sent
+            self._start_after_preview = True
+            preview = True
+        self._share_mode = mode
+        self.save_settings()
+        pgn = os.path.join(CACHE_DIR, os.path.basename(self.share_proof) + ".pgn")
+        self._share_args = (preview, reach, most, poll, pgn)
+        if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and \
+                os.path.getmtime(pgn) >= os.path.getmtime(self.share_proof):
+            return self._share_launch()
+        exe = self.exe()
+        if not exe:
+            return
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        self._forget_pgn(pgn)
+        self.v_share_phase.set("Reading the proof...")
+        self._run_aux([exe, "line", self.share_proof, "--pgn", pgn] + self.tb_read_args(), "sharepgn")
+
+    def _share_launch(self):
+        preview, reach, most, poll, pgn = self._share_args
+        self.share_job = ShareJob(self.share_q, self._adb_client(), self.share_proof, pgn, reach=reach,
+                                  max_waiting=most, poll=poll, dry_run=preview, mode=self._share_mode)
+        if not preview:
+            self._confirmed_for = None
+        self.share_preview = preview
+        self.share_job.start()
+        if not preview:
+            self._awake("share", True)
+        how = "top-down" if self._share_mode == "top" else f"bottom-up from mate in {reach}"
+        self._share_log(f"Previewing {os.path.basename(self.share_proof)}." if preview
+                        else f"Sharing {os.path.basename(self.share_proof)} {how}.")
+        self._share_buttons()
+
+    def _confirm_share(self):
+        if not self._share_estimate or self._share_estimate[0] != self.share_proof:
+            return
+        est, mode = self._share_estimate[2], self.v_adb_mode.get()
+        if est["root"] == "solved":
+            messagebox.showinfo(APP_NAME, self._estimate_text(est, mode))
+            return
+        other = "bottom" if mode == "top" else "top"
+        if messagebox.askyesno(APP_NAME, self._estimate_text(est, mode) + "\n\nFor comparison - "
+                               + self._estimate_text(est, other) + "\n\nStart sharing "
+                               + ("top-down" if mode == "top" else "bottom-up") + " now?"):
+            self._confirmed_for = (self.share_proof, mode, self._share_estimate[1])
+            self.share_start(preview=False)
+
+    def share_pause(self):
+        if self.share_job and self.share_job.is_alive():
+            self.share_job.stop()
+            self.v_share_phase.set("Pausing after the current step...")
+
+    def share_withdraw(self):
+        if not self.share_proof or not self.adb_user:
+            return
+        st = load_json(self._share_state_path(self.share_proof), {})
+        mine = {k for k, r in (st.get("requested") or {}).items() if not r.get("done_t")}
+        if not messagebox.askyesno(APP_NAME, "Pause this share and cancel its requests that AtomicDB hasn't started?"):
+            return
+        self.share_pause()
+        client = self._adb_client()
+
+        def work():
+            try:
+                queue_now = client.my_queue()
+                n = 0
+                for k, t in queue_now.items():
+                    if k in mine and t.get("state") == "PENDING" and t.get("task_id"):
+                        n += bool(client.cancel(t["task_id"]))
+                self.share_q.put(("share", {"log": f"Withdrew {n} waiting request{'s' if n != 1 else ''}."}))
+            except AtomicDBError as e:
+                self.share_q.put(("share", {"log": f"Couldn't withdraw: {e}"}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _share_log(self, text):
+        t = self.share_log
+        t.configure(state="normal")
+        t.insert("end", time.strftime("%H:%M  ") + text + "\n")
+        t.see("end")
+        t.configure(state="disabled")
+
+    def _share_event(self, m):
+        if "log" in m:
+            self._share_log(m["log"])
+        if "plan" in m:
+            self.share_bar.configure(maximum=max(1, m["plan"]))
+        if "progress" in m:
+            p = m["progress"]
+            self.share_bar.configure(maximum=max(1, p["total"]), value=p["done"])
+            pct = p["done"] / max(1, p["total"])
+            parts = [f"{p['done']:,} of {p['total']:,} positions confirmed by AtomicDB ({pct:.0%})",
+                     *([f"{self._hours(p['eta'] / 3600)} left at the current pace"] if p.get("eta") else []),
+                     f"{p['waiting']} waiting in its queue", f"{p['sent']:,} request{'s' if p['sent'] != 1 else ''} sent"]
+            if p.get("deferred"):
+                parts.append(f"{p['deferred']} short defences held back")
+            if p.get("conflicts"):
+                parts.append(f"{p['conflicts']} disagreement{'s' if p['conflicts'] != 1 else ''}!")
+            self.v_share_counts.set("  ·  ".join(parts))
+        if "preview" in m:
+            est = m["preview"]
+            self._share_estimate = (self.share_proof, self.share_job.reach, est)
+            self._share_log("Preview (nothing was sent):")
+            for mode in ("top", "bottom"):
+                self._share_log("  " + self._estimate_text(est, mode))
+        phase = m.get("phase")
+        if phase == "planning":
+            self.v_share_phase.set("Reading the proof...")
+        elif phase == "checking":
+            self.v_share_phase.set("Asking AtomicDB...")
+        elif phase == "waiting":
+            self.v_share_phase.set(f"Waiting for AtomicDB's workers - next check at "
+                                   f"{time.strftime('%H:%M', time.localtime(m['next_round']))}.")
+        elif phase == "done":
+            self.v_share_phase.set("✔ Done: AtomicDB has re-solved this proof's starting position.")
+            self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!")
+            self._awake("share", False)
+        elif phase == "previewed":
+            self.v_share_phase.set("Preview finished - press Start sharing to begin.")
+            if self._start_after_preview:
+                self._start_after_preview = False
+                self.root.after(250, self._confirm_share)
+        elif phase == "stopped":
+            self.v_share_phase.set("Paused. Press Start sharing to resume from where it stopped.")
+            self._awake("share", False)
+        elif phase == "error":
+            self.v_share_phase.set("Stopped: " + m["error"])
+            self._share_log("Stopped: " + m["error"])
+            self._awake("share", False)
+        if phase in ("done", "previewed", "stopped", "error"):
+            self.root.after(200, self._share_buttons)
+
     def on_close(self):
         if self.runner.busy:
             if not messagebox.askyesno(APP_NAME, "provari is still running. Stop it and quit?"):
                 return
             self.runner.stop()
         self.aux.stop()
+        if self.share_job and self.share_job.is_alive():
+            self.share_job.stop()
+            self.share_job.join(3)
         for _, tree in self._proof_cache.values():
             tree.close()
         self.save_settings()

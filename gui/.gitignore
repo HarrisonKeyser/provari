@@ -6,3 +6,4 @@ Proofs/
 cache/
 __pycache__/
 *.pyc
+shares/

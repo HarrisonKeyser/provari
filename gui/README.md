@@ -16,6 +16,7 @@ provari is a command-line program. Provari Solver puts a board on top of it: pla
 - **No time limit.** Search until provari finds a win, proves there is none, or fills its memory, or until you press Stop. The PC is kept awake meanwhile.
 - **Keep looking for shorter wins.** With no time limit, every win is saved the moment it is found (`proof-…-in48.pvr`, then `-in47.pvr`, …). The search goes on until provari proves no shorter win exists, or you stop it.
 - **Explore proofs on the board.** At each position the winning side's move is shown, and every defence is listed with how long it lasts, longest first. Click a defence or play it on the board. You can copy any line into your own move list, and explore a saved proof while a new search is still running.
+- **Share proofs with AtomicDB.** Sign in with your [AtomicDB](https://belzedar.duckdns.org/atomicdb/) account, and the app helps AtomicDB re-solve a proven position. AtomicDB's own workers prove every position themselves; the proof tells them which positions to look at, a few at a time, until AtomicDB has proven the starting position. You can share **top-down** (the default, lightest on AtomicDB's workers: deeper positions are sent only where AtomicDB can't solve one on its own) or **bottom-up** (faster, good for small proofs). A free preview estimates the requests and worker time for both before anything is sent. A progress bar shows the positions AtomicDB has confirmed and the time left at the current pace, and a share can be paused and resumed, even after closing the app.
 - **Verify and export.** Run provari's independent checker on a proof, or export its tree as PGN.
 - **Threads and memory recommendations.** These are worked out from your CPU and your free RAM, and the reasoning is shown in the app.
 - **Dark and light themes**, and four board colour sets.
@@ -48,6 +49,8 @@ The app runs `provari.exe` with the options you choose and reads its output:
 - **Searches** use `provari prove`.
 - **Verifying** uses `provari check`.
 - **Exploring a proof** reads the proof's tree from `provari line --pgn`. These exports can be hundreds of MB, so the app indexes the file once (a few seconds, then saved in `cache/`) and reads only the positions you visit. The cache keeps the six most recent exports.
+
+Sharing with AtomicDB uses its documented API: `api/query` to read a position (one lookup also gives the status of every move from it), `api/request` to queue one, and `api/my-queue/` to see which requests are still waiting. AtomicDB has no way to upload a proof, so the app queues positions instead. It never asks for the same position twice by accident, since a repeated request buys a deeper and costlier search. It holds back short defences until their parent has been analysed, and it stays well under the API's rate limit. Your password is sent only to AtomicDB; with "remember me" it is kept in Windows Credential Manager. Each share's progress is saved in `shares/`.
 
 The "shorter wins with no time limit" feature runs one search after another with `--most N-1`, because provari writes a proof only when a search ends.
 
