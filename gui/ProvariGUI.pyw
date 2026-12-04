@@ -2402,6 +2402,8 @@ class App:
             self.set_proof(s["proof"])
         self._apply_auto_state()
         self._apply_unlimited_state()
+        if self.v_adb_partner.get():
+            self._adb_partner_changed()
         self._toggle_settings(self.v_settings_open.get() and not self.compact)
         for v in (self.v_seconds, self.v_threads, self.v_memory, self.v_use_tb, self.v_shorten, self.v_unlimited,
                   self.v_adb_ceiling, self.v_adb_solve, self.v_adb_partner):
@@ -2782,14 +2784,14 @@ class App:
         Tooltip(ceil, "Before searching, ask AtomicDB whether it already knows a win from this position.\n"
                       "If it does, provari only looks for wins at least that short (Max moves), which is\n"
                       "usually much faster. Max moves you set yourself still applies if it's lower.")
-        solve = ttk.Checkbutton(opts, text="Solve for AtomicDB", variable=self.v_adb_solve,
+        solve = ttk.Checkbutton(opts, text="Solve using AtomicDB", variable=self.v_adb_solve,
                                 style="Switch.TCheckbutton")
         self.sw_adb_solve = solve
         partner = ttk.Checkbutton(opts, text="Work with AtomicDB", variable=self.v_adb_partner,
-                                  style="Switch.TCheckbutton")
+                                  style="Switch.TCheckbutton", command=self._adb_partner_changed)
         partner.grid(row=1, column=3, sticky="w", pady=(8, 0))
         Tooltip(partner, "For positions a bit too hard for provari alone: provari searches with AtomicDB as a "
-                         "partner.\nEverything 'Solve for AtomicDB' does, and besides, when provari stays stuck "
+                         "partner.\nEverything 'Solve using AtomicDB' does, and besides, when provari stays stuck "
                          f"on a position for\n{AtomicDBPartner.DWELL} seconds, AtomicDB's workers are asked to "
                          "analyse it; whatever they solve reaches\nprovari at once. When provari finds the win, it "
                          "is shared with AtomicDB (top-down), so that\nAtomicDB re-solves the position itself.\n\n"
@@ -3112,8 +3114,8 @@ class App:
                  "your account allows up to 10,000 in all. A running share uses the number it started with."),
                 ("Check every (s)", self.v_adb_poll, 15, 3600,
                  "How often to look at your queue and at positions whose requests finished."),
-                ("Solve for AtomicDB: look up first", self.v_adb_lookups, 10, 100000,
-                 "With 'Solve for AtomicDB' on (Prove settings), how many AtomicDB positions to look up\n"
+                ("Solve using AtomicDB: look up first", self.v_adb_lookups, 10, 100000,
+                 "With 'Solve using AtomicDB' on (Prove settings), how many AtomicDB positions to look up\n"
                  "near the position before the search starts: about 15 a second. Each lookup also\n"
                  "tells provari about every move AtomicDB has solved from there. During the search,\n"
                  "more lookups follow by themselves, along the line provari is working on."))):
@@ -3162,6 +3164,17 @@ class App:
             self.settings_panel.grid_forget()
         self._update_summary()
 
+    def _adb_partner_changed(self):
+        """Work with AtomicDB does everything Solve using AtomicDB does: that switch shows on, and stays
+        on, while it is."""
+        if self.v_adb_partner.get():
+            self._solve_before_partner = self.v_adb_solve.get()
+            self.v_adb_solve.set(True)
+            self.sw_adb_solve.state(["disabled"])
+        else:
+            self.sw_adb_solve.state(["!disabled"])
+            self.v_adb_solve.set(getattr(self, "_solve_before_partner", self.v_adb_solve.get()))
+
     def _update_summary(self):
         t = "no time limit" if self.v_unlimited.get() else f"{self.v_seconds.get()} s"
         th = self.v_threads.get()
@@ -3179,7 +3192,7 @@ class App:
         if self.v_adb_partner.get():
             parts.append("working with AtomicDB")
         elif self.v_adb_solve.get():
-            parts.append("solving for AtomicDB")
+            parts.append("solving using AtomicDB")
         self.v_summary.set("  ·  ".join(parts))
 
     def _tool_changed(self):
@@ -4133,7 +4146,7 @@ class App:
         j = self.job
         solve = self.v_adb_solve.get() or j.get("partner")
         if solve and "--outside" not in feats:
-            self.write_log("Solve for AtomicDB needs the provari that comes with Provari Solver (it knows "
+            self.write_log("Solve using AtomicDB needs the provari that comes with Provari Solver (it knows "
                            "--outside); this one doesn't - searching without it.", "err")
             solve = False
         try:
