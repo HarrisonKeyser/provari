@@ -1231,7 +1231,7 @@ class AtomicDBClient:
     Calls are spaced out (at most `rate` a second; the server allows 20) and retried on network
     errors, 5xx and 429 with a growing pause."""
 
-    def __init__(self, base=ATOMICDB_URL, username="", password="", rate=8.0):
+    def __init__(self, base=ATOMICDB_URL, username="", password="", rate=18.0):
         self.base = base.rstrip("/")
         self.username, self.password = username, password
         self.gap = 1.0 / max(0.5, rate)
@@ -1459,6 +1459,7 @@ class ShareJob(threading.Thread):
         s.setdefault("light_ok", [])     # positions whose short defences may now be queued one by one
         self.solved, self.split = set(s["solved"]), set(s["split"])
         self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
+        self.offline = False     # previews: no lookups beyond the starting position
         self.dirty = set()       # keys to ask about again next round (something below them changed)
         return s
 
@@ -1488,6 +1489,13 @@ class ShareJob(threading.Thread):
             self.loss = "BLACK_WIN" if self.att else "WHITE_WIN"
             self.emit(phase="planning")
             self._plan()
+            if self.dry_run:
+                # a preview looks up only the starting position: going through every position of a big
+                # proof one lookup at a time would take minutes or hours, and the share itself does that
+                # only where it has to. The bottom-up figures are worked out from the proof instead.
+                self.emit(phase="checking")
+                self.rows[pos_key(self.tree.root.fen)] = (self.client.query(self.tree.root.fen), self.state["rounds"] + 1)
+                self.offline = True
             while not self.stop_event.is_set():
                 self._round()
                 self.save()
@@ -1601,6 +1609,8 @@ class ShareJob(threading.Thread):
         request for it finished, or every 30 rounds (others may have solved it meanwhile).  Below a
         position AtomicDB doesn't have at all, nothing is looked up: it won't have those either."""
         k, rnd = pos_key(node.fen), self.state["rounds"]
+        if self.offline:  # a preview: only what was already looked up, no new lookups
+            return (self.rows.get(k) or (None,))[0]
         if node.parent is not None and pos_key(node.parent.fen) in self.absent and k not in self.dirty:
             self.absent.add(k)
             return None
@@ -1716,7 +1726,7 @@ class ShareJob(threading.Thread):
                            "worker_hours": (lo * secs / 3600, hi * secs / 3600)},
                 "top": {"now": 0 if self.root_status == "solved" else 1, "high": self.total + self.deferred,
                         "levels": self.levels, "worker_hours": (secs / 3600, (self.total + self.deferred) * secs / 3600)},
-                "seconds_per_request": secs}
+                "seconds_per_request": secs, "upper": self.offline}
 
     def _held_back(self, node):
         """A short defence waits until its parent has been analysed (that often settles it)."""
@@ -4095,6 +4105,13 @@ class App:
                     "AtomicDB's queue.")
         b = est["bottom"]
         span = f"{b['low']:,}" if b["low"] == b["high"] else f"{b['low']:,} to {b['high']:,}"
+        if est.get("upper"):
+            start = "" if b["now"] == b["low"] == b["high"] else \
+                f"{b['now']:,} request{'s' if b['now'] != 1 else ''} at the start and "
+            return (f"Bottom-up: at most {start}about {span} in all ({self._hours(b['worker_hours'][0])}"
+                    + (f" to {self._hours(b['worker_hours'][1])}" if b["high"] != b["low"] else "")
+                    + " of worker time) - fewer for whatever AtomicDB has already solved, which the share "
+                    "looks up as it goes. It goes as fast as AtomicDB's queue allows.")
         return (f"Bottom-up: {b['now']:,} request{'s' if b['now'] != 1 else ''} now, about {span} in all "
                 f"({self._hours(b['worker_hours'][0])}"
                 + (f" to {self._hours(b['worker_hours'][1])}" if b["high"] != b["low"] else "")
