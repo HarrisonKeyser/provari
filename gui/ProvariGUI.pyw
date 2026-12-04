@@ -1572,6 +1572,37 @@ def adb_findings(fen, row, root_key):
     return verdicts, nxt
 
 
+def adb_unexplored(fen, row):
+    """The children of a position that AtomicDB's row shows it has neither solved nor searched:
+    those it never looked into, the moves its own analysis left 'unexplored'."""
+    if not row:
+        return []
+    b = chess.variant.AtomicBoard(fen)
+    listed = {m.get("uci"): m for m in row.get("moves") or []}
+    out = []
+    for mv in b.legal_moves:
+        m = listed.get(mv.uci()) or {}
+        if m.get("status") in ADB_WIN or m.get("visits") or m.get("searched_nodes"):
+            continue
+        child = b.copy(stack=False)
+        child.push(mv)
+        if child.is_game_over() or loses_at_once(child):
+            continue  # nothing for AtomicDB's workers to do
+        out.append(child.fen())
+    return out
+
+
+def loses_at_once(board):
+    """Whether the side to move can win at once here: explode the king, or mate."""
+    for mv in board.legal_moves:
+        if board.is_capture(mv) or board.gives_check(mv):
+            nb = board.copy(stack=False)
+            nb.push(mv)
+            if nb.is_variant_loss() or nb.is_checkmate():
+                return True
+    return False
+
+
 def verdict_line(fen, winner, moves):
     """A verdict as provari's --outside reads one."""
     return f"{fen}\t{winner}" + (f"\t{moves}" if moves is not None else "")
@@ -1726,7 +1757,8 @@ class LiveLookups:
             a = (row or {}).get("analysis") or {}
             self.info[k] = {"in_tree": row is not None, "status": (row or {}).get("status"),
                             "analysed": bool(row) and (bool(row.get("visits")) or max(
-                                a.get("budget_nodes") or 0, a.get("nodes") or 0) >= ShareJob.NODES_PER_REQUEST)}
+                                a.get("budget_nodes") or 0, a.get("nodes") or 0) >= ShareJob.NODES_PER_REQUEST),
+                            "fresh": adb_unexplored(f, row)}
             verdicts, _ = adb_findings(f, row, self.root_key)
             new = []
             with self.lock:
@@ -1741,44 +1773,60 @@ class LiveLookups:
 
 class AtomicDBPartner:
     """'Work with AtomicDB': while provari searches, asks AtomicDB's workers to analyse the
-    positions provari is stuck on - those that stay on its hardest line for DWELL seconds - and
-    looks each up again once analysed, so that whatever AtomicDB solves reaches provari at once
-    (through LiveLookups). A position AtomicDB analysed without solving is not asked for again:
-    the search moves on below it, and the positions it gets stuck on there are asked for in turn.
-    At most `max_waiting` requests wait in AtomicDB's queue at once."""
+    positions along the line provari is working on (`line`), and looks each up again once
+    analysed, so that whatever AtomicDB solves reaches provari at once (through LiveLookups). A
+    position AtomicDB has already searched or solved is not asked for again. At most `max_waiting`
+    requests wait in AtomicDB's queue at once; the newest go first."""
 
-    DWELL = 30
     POLL = 30
 
-    def __init__(self, client, live, root_fen, max_waiting=100):
+    def __init__(self, client, live, root_fen, max_waiting=100, attacker_white=True):
         self.client, self.live, self.root_key = client, live, pos_key(root_fen)
+        self.attacker_white = attacker_white
         self.max_waiting = max_waiting
-        self.since = {}                # key -> (when it came onto the line, fen)
         self.requested = {}            # key -> {"fen", "t", "done"}
         self.todo, self.pending = [], set()
         self.lock, self.done = threading.Lock(), threading.Event()
         self.sent = self.errors = 0
+        self.searched = set()          # stuck positions AtomicDB had already searched or solved
+        self.opened = set()            # defender positions on the line whose replies were sent
         self.problem = ""
         threading.Thread(target=self._work, daemon=True).start()
 
     def line(self, fens):
-        """provari's hardest line, as it reports it every second or so."""
-        now = time.time()
-        keys = {pos_key(f): f for f in fens}
+        """provari's hardest line, as it reports it every second or so. Every position on it that
+        AtomicDB hasn't searched or solved goes to its workers at once, and so does every reply
+        AtomicDB never looked into from a defender position on it (a proof needs each of them won):
+        the deep end of the line first, where the positions are small enough for AtomicDB's workers
+        to finish - the ones provari stays stuck on are usually too big for them as well."""
         with self.lock:
-            for k in list(self.since):
-                if k not in keys:
-                    del self.since[k]
-            for k, f in keys.items():
-                self.since.setdefault(k, (now, f))
-            for k, (t, f) in self.since.items():
-                if now - t < self.DWELL or k == self.root_key or k in self.requested or k in self.pending:
+            for f in fens:  # the root first, the deep end last: sent first (`_loop` takes the newest)
+                k = pos_key(f)
+                if k == self.root_key:
                     continue
                 info = self.live.info.get(k)
-                if info is None or info["analysed"] or info["status"] in ADB_WIN:
-                    continue  # not looked up yet, or AtomicDB has already searched or solved it
-                self.requested[k] = {"fen": f, "t": None, "done": False}
-                self.todo.append(f)
+                if info is None:
+                    continue  # not looked up yet: on a later line
+                if info["status"] in ADB_WIN:
+                    continue
+                if info["analysed"]:
+                    self.searched.add(k)
+                elif k not in self.requested and k not in self.pending:
+                    self._want(k, f)
+                if k not in self.opened and chess.variant.AtomicBoard(f).turn != self.attacker_white:
+                    self.opened.add(k)
+                    for cf in info.get("fresh") or []:
+                        ck = pos_key(cf)
+                        if ck not in self.requested and ck not in self.pending:
+                            self._want(ck, cf)
+
+    def _want(self, k, f):
+        self.requested[k] = {"fen": f, "t": None, "done": False}
+        self.todo.append(f)
+        if len(self.todo) > 5000:  # the line has long moved on from the oldest: forget them
+            for old in self.todo[:1000]:
+                self.requested.pop(pos_key(old), None)
+            del self.todo[:1000]
 
     def solved(self):
         return sum(1 for k in self.requested if (self.live.info.get(k) or {}).get("status") in ADB_WIN)
@@ -1790,6 +1838,14 @@ class AtomicDBPartner:
         self.done.set()
 
     def _work(self):
+        while not self.done.is_set():
+            try:
+                self._loop()
+            except Exception as e:  # keep going: a bad answer must not end the partnership
+                self.problem = f"{type(e).__name__}: {e}"
+                time.sleep(5)
+
+    def _loop(self):
         next_poll = time.time() + self.POLL
         while not self.done.wait(1.0):
             with self.lock:
@@ -1810,7 +1866,8 @@ class AtomicDBPartner:
                 except AtomicDBError as e:
                     self.errors += 1
                     self.problem = str(e)
-                    self.requested.pop(k, None)
+                    with self.lock:
+                        self.requested.pop(k, None)
             if time.time() < next_poll:
                 continue
             next_poll = time.time() + self.POLL
@@ -2791,9 +2848,9 @@ class App:
                                   style="Switch.TCheckbutton", command=self._adb_partner_changed)
         partner.grid(row=1, column=3, sticky="w", pady=(8, 0))
         Tooltip(partner, "For positions a bit too hard for provari alone: provari searches with AtomicDB as a "
-                         "partner.\nEverything 'Solve using AtomicDB' does, and besides, when provari stays stuck "
-                         f"on a position for\n{AtomicDBPartner.DWELL} seconds, AtomicDB's workers are asked to "
-                         "analyse it; whatever they solve reaches\nprovari at once. When provari finds the win, it "
+                         "partner.\nEverything 'Solve using AtomicDB' does, and besides, the positions on the line "
+                         "provari is working on, and the\nreplies AtomicDB never looked into there, go to "
+                         "AtomicDB's workers; whatever they solve reaches\nprovari at once. When provari finds the win, it "
                          "is shared with AtomicDB (top-down), so that\nAtomicDB re-solves the position itself.\n\n"
                          "Best with no time limit. Needs your AtomicDB account (AtomicDB tab) and the provari\n"
                          "that comes with this app. At most 1,000 requests wait at a time (AtomicDB tab, Options).")
@@ -4252,10 +4309,13 @@ class App:
         if pt is not None:
             t0, sent0, solved0 = self._partner_noted
             solved = pt.solved()
-            if (pt.sent != sent0 or solved != solved0) and time.time() - t0 > 60:
+            if time.time() - t0 > 60:
+                skipped = (f"; {len(pt.searched):,} positions provari sat on were already searched by "
+                           "AtomicDB, so they weren't sent again" if pt.searched else "")
                 self.write_log(f"Working with AtomicDB: {pt.sent:,} positions sent to its workers "
                                f"({pt.waiting():,} waiting), {solved:,} solved by them; "
-                               f"{self.live.added:,} AtomicDB wins handed to provari so far.", "good")
+                               f"{self.live.lookups:,} looked up during the search and {self.live.added:,} "
+                               f"AtomicDB wins handed to provari{skipped}.", "good")
                 self._partner_noted = (time.time(), pt.sent, solved)
             if pt.problem:
                 self.write_log(f"AtomicDB: {pt.problem}", "err")
@@ -4316,7 +4376,8 @@ class App:
                     most_waiting = max(1, int(self.v_adb_partner_max.get()))
                 except ValueError:
                     most_waiting = 1000
-                self.partner = AtomicDBPartner(self._adb_client(), self.live, j["fen"], most_waiting)
+                self.partner = AtomicDBPartner(self._adb_client(), self.live, j["fen"], most_waiting,
+                                               attacker_white=j["who"] == "White")
                 self._partner_noted = (time.time(), 0, 0)
         return started
 
