@@ -1519,70 +1519,209 @@ def cred_delete():
             pass
 
 
-def atomicdb_survey(client, fen, attacker_white, lookups=0, cancelled=lambda: False, progress=None):
+ADB_WIN = {"WHITE_WIN": "white", "BLACK_WIN": "black"}
+
+
+def adb_findings(fen, row, root_key):
+    """What AtomicDB's row for `fen` tells a search: the verdicts [(key, fen, winner, moves)] on the
+    position and on the children it declares won, and the children it has analysed but not solved,
+    to look up in turn.
+
+    AtomicDB's 'mate' on a move is signed from the mover's side (negative: the mover is mated) and
+    counts the winner's moves along it, that move included when the winner makes it - so the
+    child's own count is one less then."""
+    verdicts, nxt = [], []
+    if row is None:
+        return verdicts, nxt
+    b = chess.variant.AtomicBoard(fen)
+    key = pos_key(fen)
+    moves = row.get("moves") or []
+    own = ADB_WIN.get(row.get("status"))
+    if own and key != root_key:
+        mates = [abs(m["mate"]) for m in moves
+                 if isinstance(m.get("mate"), int) and ADB_WIN.get(m.get("status")) == own]
+        count = None
+        if mates and b.turn == (own == "white"):
+            count = min(mates)
+        elif mates and len(mates) == b.legal_moves.count():
+            count = max(mates)
+        verdicts.append((key, fen, own, count))
+    for m in moves:
+        try:
+            mv = chess.Move.from_uci(m.get("uci") or "")
+        except ValueError:
+            continue
+        if mv not in b.legal_moves:
+            continue
+        child = b.copy(stack=False)
+        child.push(mv)
+        if child.is_game_over():
+            continue
+        ck = pos_key(child.fen())
+        winner = ADB_WIN.get(m.get("status"))
+        if winner:
+            if ck == root_key:
+                continue
+            mate = m.get("mate")
+            count = None
+            if isinstance(mate, int):
+                count = max(0, abs(mate) - 1) if b.turn == (winner == "white") else abs(mate)
+            verdicts.append((ck, child.fen(), winner, count))
+        elif m.get("visits") or m.get("searched_nodes"):
+            nxt.append(child.fen())
+    return verdicts, nxt
+
+
+def verdict_line(fen, winner, moves):
+    """A verdict as provari's --outside reads one."""
+    return f"{fen}\t{winner}" + (f"\t{moves}" if moves is not None else "")
+
+
+def atomicdb_survey(client, fen, attacker_white, lookups=0, cancelled=lambda: False, progress=None,
+                    workers=4):
     """What AtomicDB knows near a position, for a search: its row for the position itself, the
     ceiling (the attacker moves of the win AtomicDB knows from there, if it knows one) and, with
     `lookups` > 0, the positions it declares won, from a breadth-first walk of its tree from there
-    of at most that many lookups: [(fen, 'white'|'black', moves or None)].
-
-    A row's move list gives every explored child's status, so each lookup settles all the
-    children it lists; only children AtomicDB has analysed but not solved are looked up in turn.
-    AtomicDB's 'mate' on a move counts the attacker's moves along it, that move included when the
-    attacker makes it - so the child's own count is one less then."""
+    of at most that many lookups: {key: (fen, 'white'|'black', moves or None)}, and the positions
+    looked up. A row's move list gives every explored child's status, so each lookup settles all
+    the children it lists; only children AtomicDB has analysed but not solved are looked up in
+    turn. A few lookups are in flight at once, as each waits on AtomicDB's answer."""
     from collections import deque
-    win = {"WHITE_WIN": "white", "BLACK_WIN": "black"}
-    attacker = "white" if attacker_white else "black"
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
     root_key = pos_key(fen)
-    seen, queue, found, done = {root_key}, deque([fen]), {}, 0
+    seen, queue, found, done, looked = {root_key}, deque([fen]), {}, 0, set()
     root_row = None
-    while queue and not cancelled():
-        f = queue.popleft()
-        row = client.query(f)
-        done += 1
-        if f is fen:
-            root_row = row
-        if progress:
-            progress(done, len(found))
-        if lookups <= 0:
-            break  # only the position itself was asked for
-        if row is None:
-            continue
-        b = chess.variant.AtomicBoard(f)
-        for m in row.get("moves") or []:
-            try:
-                mv = chess.Move.from_uci(m.get("uci") or "")
-                if mv not in b.legal_moves:
-                    continue
-            except ValueError:
-                continue
-            child = b.copy(stack=False)
-            child.push(mv)
-            if child.is_game_over():
-                continue
-            ck = pos_key(child.fen())
-            winner = win.get(m.get("status"))
-            if winner:
-                mate = m.get("mate")
-                moves = None
-                if isinstance(mate, int):
-                    moves = max(0, mate - 1) if (b.turn == (winner == "white")) else mate
-                if ck != root_key and ck not in found:
-                    found[ck] = (child.fen(), winner, moves)
-            elif (m.get("visits") or m.get("searched_nodes")) and ck not in seen:
-                seen.add(ck)
-                queue.append(child.fen())
-        if done >= lookups:
-            break
+    budget = max(1, lookups)
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        pending = {}
+        while (queue or pending) and not cancelled():
+            while queue and len(pending) < workers and done + len(pending) < budget:
+                f = queue.popleft()
+                pending[pool.submit(client.query, f)] = f
+            if not pending:
+                break
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                f = pending.pop(fut)
+                done += 1
+                looked.add(pos_key(f))
+                try:
+                    row = fut.result()
+                except AtomicDBError:
+                    row = None
+                if f is fen:
+                    root_row = row
+                if lookups > 0:
+                    verdicts, nxt = adb_findings(f, row, root_key)
+                    for k, vf, w, n in verdicts:
+                        found.setdefault(k, (vf, w, n))
+                    for cf in nxt:
+                        ck = pos_key(cf)
+                        if ck not in seen:
+                            seen.add(ck)
+                            queue.append(cf)
+            if progress:
+                progress(done, len(found))
+            if lookups <= 0:
+                break
+        for fut in pending:
+            fut.cancel()
+    attacker = "white" if attacker_white else "black"
     ceiling = None
-    if root_row and win.get(root_row.get("status")) == attacker:
+    if root_row and ADB_WIN.get(root_row.get("status")) == attacker:
         b = chess.variant.AtomicBoard(fen)
-        mates = [m.get("mate") for m in root_row.get("moves") or [] if win.get(m.get("status")) == attacker]
-        if b.turn == attacker_white:
-            known = [x for x in mates if isinstance(x, int)]
-            ceiling = min(known) if known else None
-        elif mates and all(isinstance(x, int) for x in mates) and len(mates) == b.legal_moves.count():
+        mates = [abs(m["mate"]) for m in root_row.get("moves") or []
+                 if ADB_WIN.get(m.get("status")) == attacker and isinstance(m.get("mate"), int)]
+        if mates and b.turn == attacker_white:
+            ceiling = min(mates)
+        elif mates and len(mates) == b.legal_moves.count():
             ceiling = max(mates)
-    return {"row": root_row, "ceiling": ceiling, "outside": list(found.values()), "lookups": done}
+    return {"row": root_row, "ceiling": ceiling, "found": found, "looked": looked, "lookups": done}
+
+
+def line_positions(root_fen, text):
+    """The positions along the line in a provari status line ('... 4. Nd5 (2 left) e6 5. Nf7 ...'),
+    played from the search's root."""
+    m = re.search(r"\b\d+\.(?:\.\.)?\s", text or "")
+    if not m:
+        return []
+    b = chess.variant.AtomicBoard(root_fen)
+    out = []
+    for tok in re.sub(r"\(\d+ left\)", " ", text[m.start():]).split():
+        tok = re.sub(r"^\d+\.(?:\.\.)?", "", tok)
+        if not tok:
+            continue
+        try:
+            b.push_san(tok)
+        except ValueError:
+            break
+        out.append(b.fen())
+    return out
+
+
+class LiveLookups:
+    """While provari searches with AtomicDB's verdicts: looks up the positions on the line it is
+    working on - where the search spends its effort - and hands every new verdict to provari as it
+    arrives. Lines come every second or so; their newest positions go first, each looked up once
+    per search (and per chain of searches)."""
+
+    def __init__(self, client, root_fen, looked, found, workers=3):
+        self.client, self.root_key = client, pos_key(root_fen)
+        self.looked, self.found = looked, found          # shared with the job: keys, {key: verdict}
+        self.want, self.queued = [], set()
+        self.lock, self.wake, self.done = threading.Lock(), threading.Event(), threading.Event()
+        self.out = queue.Queue()                           # verdict lines for provari
+        self.lookups = self.added = 0
+        for _ in range(workers):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def offer(self, fens):
+        with self.lock:
+            for f in fens:
+                k = pos_key(f)
+                if k in self.looked or k in self.queued or k == self.root_key:
+                    continue
+                self.queued.add(k)
+                self.want.append(f)
+            if len(self.want) > 300:  # the line has moved on: drop the oldest
+                for f in self.want[:-300]:
+                    self.queued.discard(pos_key(f))
+                del self.want[:-300]
+        if self.want:
+            self.wake.set()
+
+    def stop(self):
+        self.done.set()
+        self.wake.set()
+
+    def _work(self):
+        while not self.done.is_set():
+            self.wake.wait(1.0)
+            with self.lock:
+                if not self.want:
+                    self.wake.clear()
+                    continue
+                f = self.want.pop()          # the newest, deepest first
+                k = pos_key(f)
+                self.queued.discard(k)
+                if k in self.looked:
+                    continue
+                self.looked.add(k)
+            try:
+                row = self.client.query(f)
+            except AtomicDBError:
+                continue
+            self.lookups += 1
+            verdicts, _ = adb_findings(f, row, self.root_key)
+            new = []
+            with self.lock:
+                for vk, vf, w, n in verdicts:
+                    if vk not in self.found:
+                        self.found[vk] = (vf, w, n)
+                        new.append(verdict_line(vf, w, n))
+                self.added += len(new)
+            for line in new:
+                self.out.put(line)
 
 
 class ShareJob(threading.Thread):
@@ -2129,7 +2268,10 @@ class App:
         # searching with AtomicDB: off unless turned on; partial proofs on
         self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
-        self.v_adb_lookups = tk.StringVar(value=str(s.get("adb_lookups", 2000)))
+        # lookups before a search starts (more follow during it); 2000 was the old default
+        lk = str(s.get("adb_lookups", 300))
+        self.v_adb_lookups = tk.StringVar(value="300" if lk == "2000" else lk)
+        self.live = None
         self.v_partial = tk.BooleanVar(value=bool(s.get("partial", True)))
         self.prep_q, self.prep = queue.Queue(), None
         self.share_q, self.shares = queue.Queue(), {}
@@ -2538,13 +2680,15 @@ class App:
                       "usually much faster. Max moves you set yourself still applies if it's lower.")
         solve = ttk.Checkbutton(opts, text="Solve for AtomicDB", variable=self.v_adb_solve,
                                 style="Switch.TCheckbutton")
+        self.sw_adb_solve = solve
         solve.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
-        Tooltip(solve, lambda: "Before searching, collect the positions near this one that AtomicDB already "
-                               "declares won (up to\n" f"{self.v_adb_lookups.get()} lookups, set on the AtomicDB "
-                               "tab). provari takes them as true and stops\nsearching wherever a line reaches one, "
-                               "so lines AtomicDB has solved cost nothing.\n\nThe proof then rests on AtomicDB's "
-                               "verdicts - made to help AtomicDB close positions:\nshare it with AtomicDB "
-                               "afterwards. Needs the provari that comes with this app.")
+        Tooltip(solve, lambda: "provari takes the positions AtomicDB already declares won as true, and stops "
+                               "searching\nwherever a line reaches one, so lines AtomicDB has solved cost nothing.\n"
+                               f"It looks up {self.v_adb_lookups.get()} positions near this one first (set on the "
+                               "AtomicDB tab), then keeps\nlooking up the positions on the line the search is "
+                               "working on, while it runs.\n\nThe proof then rests on AtomicDB's verdicts - made "
+                               "to help AtomicDB close positions:\nshare it with AtomicDB afterwards. Needs the "
+                               "provari that comes with this app.")
 
         ttk.Separator(sp).grid(row=4, column=0, columnspan=6, sticky="ew", pady=(10, 8))
         pc = ttk.Frame(sp)
@@ -2854,10 +2998,11 @@ class App:
                  "your account allows up to 10,000 in all. A running share uses the number it started with."),
                 ("Check every (s)", self.v_adb_poll, 15, 3600,
                  "How often to look at your queue and at positions whose requests finished."),
-                ("Solve for AtomicDB: look up", self.v_adb_lookups, 10, 100000,
+                ("Solve for AtomicDB: look up first", self.v_adb_lookups, 10, 100000,
                  "With 'Solve for AtomicDB' on (Prove settings), how many AtomicDB positions to look up\n"
-                 "near the position before the search starts: about 18 a second. Each lookup also\n"
-                 "tells provari about every move AtomicDB has solved from that position."))):
+                 "near the position before the search starts: about 15 a second. Each lookup also\n"
+                 "tells provari about every move AtomicDB has solved from there. During the search,\n"
+                 "more lookups follow by themselves, along the line provari is working on."))):
             lab = ttk.Label(st, text=label)
             lab.grid(row=0, column=2 * i, sticky="w", padx=(0 if i == 0 else 14, 4))
             sp = ttk.Spinbox(st, textvariable=var, from_=lo, to=hi, width=6)
@@ -3856,7 +4001,7 @@ class App:
         try:
             lookups = max(1, int(self.v_adb_lookups.get())) if solve else 0
         except ValueError:
-            lookups = 2000
+            lookups = 300
         fen, att_white = j["fen"], j["who"] == "White"
         client = self._adb_client()
         cancel = threading.Event()
@@ -3872,7 +4017,8 @@ class App:
                 q.put(("failed", str(e), most))
         self._busy(True)
         self.set_banner("Asking AtomicDB what it already knows about this position...", "run",
-                        f"Up to {lookups:,} lookups, about {lookups / 18:.0f} s at most." if solve else "")
+                        f"Up to {lookups:,} lookups first, about {max(1, round(lookups / 15))} s; more "
+                        "follow during the search, where it is working." if solve else "")
         self.set_status("Asking AtomicDB...")
         threading.Thread(target=work, daemon=True).start()
 
@@ -3895,6 +4041,8 @@ class App:
             return self._start_prove(most)
         res, solve = m[1], m[3]
         who = self.job["who"]
+        if solve:  # the search goes on looking things up where it works (LiveLookups)
+            self.job["found"], self.job["looked"], self.job["live"] = res["found"], res["looked"], True
         row = res["row"]
         if row is None:
             self.write_log("AtomicDB doesn't have this position in its tree yet.", "cmd")
@@ -3912,19 +4060,33 @@ class App:
             else:
                 self.write_log("AtomicDB knows no win here yet, so there is no ceiling.", "cmd")
         if solve:
-            found = res["outside"]
             self.write_log(f"AtomicDB: looked up {res['lookups']:,} positions near this one; "
-                           f"{len(found):,} are declared won, and provari takes them as settled.", "good")
-            if found:
-                os.makedirs(CACHE_DIR, exist_ok=True)
-                path = os.path.join(CACHE_DIR, "atomicdb-verdicts-"
-                                    + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt")
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("# positions AtomicDB declares won: FEN, winner, attacker moves if known\n")
-                    for fen_, winner, moves in found:
-                        f.write(f"{fen_}\t{winner}" + (f"\t{moves}" if moves is not None else "") + "\n")
-                self.job["outside"] = path
+                           f"{len(res['found']):,} are declared won, and provari takes them as settled. "
+                           "It keeps looking positions up during the search, along the line provari is "
+                           "working on.", "good")
         self._start_prove(most)
+
+    def _live_send(self):
+        """Hand provari the verdicts the lookups during the search have found."""
+        lines = []
+        try:
+            while len(lines) < 500:
+                lines.append(self.live.out.get_nowait())
+        except queue.Empty:
+            pass
+        proc = self.runner.proc
+        if lines and proc is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write("".join(f"outside {x}\n" for x in lines).encode())
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+        t, n = self._live_noted
+        if self.live.added > n and time.time() - t > 30:
+            self.write_log(f"AtomicDB, during the search: {self.live.lookups:,} positions looked up along "
+                           f"provari's line, {self.live.added:,} more declared won and handed to provari.",
+                           "cmd")
+            self._live_noted = (time.time(), self.live.added)
 
     def _launch_prove(self, most):
         j = self.job
@@ -3946,16 +4108,31 @@ class App:
             args += ["--most", str(most)]
         if j["shorten"] and not j["unlimited"]:
             args.append("--shorten")
-        if j.get("outside"):
-            args += ["--outside", j["outside"]]
+        if j.get("live"):
+            # every verdict so far, those found during earlier searches of a chain too
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            path = j.get("outside") or os.path.join(
+                CACHE_DIR, "atomicdb-verdicts-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# positions AtomicDB declares won: FEN, winner, attacker moves if known\n")
+                for vf, w, n in list(j["found"].values()):
+                    f.write(verdict_line(vf, w, n) + "\n")
+            j["outside"] = path
+            args += ["--outside", path]
         # a partial proof only while no win is in hand (the first search of a chain)
         stoppable = bool(j.get("partial")) and not (self.chain and self.chain.get("best"))
         if stoppable:
             args.append("--partial")
         args += j["tb"]
         self.run_stoppable = stoppable
-        return self._run(args, "prove", budget=None if j["unlimited"] else float(j["seconds"]),
-                         stoppable=stoppable)
+        started = self._run(args, "prove", budget=None if j["unlimited"] else float(j["seconds"]),
+                            stoppable=stoppable or bool(j.get("live")))
+        if started and j.get("live"):
+            if self.live:
+                self.live.stop()
+            self.live = LiveLookups(self._adb_client(), j["fen"], j["looked"], j["found"])
+            self._live_noted = (time.time(), 0)
+        return started
 
     def stop(self):
         if self.prep is not None:
@@ -4163,6 +4340,8 @@ class App:
                     self.set_status(msg[2][:160])
                     if self.current_run == "prove":
                         self.last_status = msg[2]
+                        if self.live is not None and self.job:
+                            self.live.offer(line_positions(self.job["fen"], msg[2]))
                 elif kind == "line":
                     _, stream, text = msg
                     (self.out_lines if stream == "out" else self.err_lines).append(text)
@@ -4188,6 +4367,8 @@ class App:
                 self._prep_event(self.prep_q.get_nowait())
         except queue.Empty:
             pass
+        if self.live is not None:
+            self._live_send()
         try:
             while True:
                 msg = self.aux.q.get_nowait()
@@ -4213,6 +4394,12 @@ class App:
 
     def _finished(self, tag, rc):
         stopped = self.runner.stopped
+        if tag == "prove" and self.live is not None:
+            live, self.live = self.live, None
+            live.stop()
+            if live.lookups:
+                self.write_log(f"AtomicDB, during the search: {live.lookups:,} positions looked up along "
+                               f"provari's line, {live.added:,} more declared won and handed to provari.", "cmd")
         self.runner.proc = None
         self._awake("search", False)
         self.progress.stop()
