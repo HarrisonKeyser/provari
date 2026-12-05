@@ -157,10 +157,9 @@ fn watch_input(stop: bool, outside: Option<std::sync::Arc<provari::outside::Outs
             if stop && line == "stop" {
                 STOP.store(true, std::sync::atomic::Ordering::Relaxed);
             } else if let (Some(outside), Some(verdict)) = (&outside, line.strip_prefix("outside "))
+                && let Err(error) = outside.add_line(verdict)
             {
-                if let Err(error) = outside.add_line(verdict) {
-                    eprintln!("outside verdict refused: {error}");
-                }
+                eprintln!("outside verdict refused: {error}");
             }
         }
     });
