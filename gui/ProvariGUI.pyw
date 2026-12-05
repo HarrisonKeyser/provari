@@ -15,6 +15,7 @@ Styled after solvedchess.com.
 
 import codecs
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -38,6 +39,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PARENT_DIR = os.path.dirname(APP_DIR)
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 HISTORY_FILE = os.path.join(APP_DIR, "history.json")
+QUEUE_FILE = os.path.join(APP_DIR, "queue.json")
 PROOFS_DIR = os.path.join(APP_DIR, "Proofs")
 PIECES_DIR = os.path.join(APP_DIR, "pieces")
 THEME_FILE = os.path.join(APP_DIR, "theme", "sv.tcl")
@@ -1283,6 +1285,232 @@ class Tooltip:
 
 ATOMICDB_URL = "https://belzedar.duckdns.org"
 SHARES_DIR = os.path.join(APP_DIR, "shares")
+CAMPAIGNS_DIR = os.path.join(APP_DIR, "campaigns")
+
+
+class PiecesCampaign:
+    """Solve in pieces: for positions too big for one search on this PC.
+
+    A search of the position runs for a while (each piece gets `minutes`). If it doesn't win, its
+    partial proof names the attacker's move it was working on and which of the defender's replies
+    it had already proven: those it hadn't become pieces, each solved by a search of its own with
+    all the memory - and split the same way if it is too big. Every piece won becomes a verdict
+    (an outside verdict, with its moves) for the searches that follow, so the position above it
+    then only needs the top of its tree: once all of a position's pieces are won, its search
+    runs again and closes it. If provari proves a piece can't be won, the move above it is
+    refuted (a verdict for the defender) and that position is searched again for another move.
+
+    Pieces are worked depth first, the easiest of a split first. The state is saved after every
+    step (campaigns/), so a stopped campaign carries on where it was."""
+    TRIES = 3   # searches of one piece that end with nothing to split before giving up
+    # A search that runs out of time (not memory) may only have been short of time: below the
+    # starting position, a piece gets up to EXTEND more searches, each twice as long, before it is
+    # split. (A half-finished search's move can be a poor one, and splitting on it digs into a
+    # line that isn't the win.) Splitting below MAX_DEPTH is taken as a sign of that: the line is
+    # given up, and the position above it searched for another move.
+    EXTEND = 2
+    MAX_DEPTH = 10
+
+    def __init__(self, root_fen, attacker, minutes):
+        self.path = self.path_for(root_fen, attacker)
+        k = pos_key(root_fen)
+        self.state = {"root": k, "root_fen": root_fen, "attacker": attacker, "minutes": minutes,
+                      "started": time.time(), "finished": False, "result": None, "searches": 0,
+                      "pieces": {k: {"fen": root_fen, "parent": None, "via": "", "status": "todo", "mate": None,
+                                     "proof": None, "tries": 0, "children": [], "depth": 0, "bound": None}},
+                      "stack": [k], "verdicts": {}}
+
+    @staticmethod
+    def path_for(root_fen, attacker):
+        tag = hashlib.sha1(f"{pos_key(root_fen)}|{attacker}".encode()).hexdigest()[:16]
+        return os.path.join(CAMPAIGNS_DIR, f"{tag}.json")
+
+    @classmethod
+    def load(cls, root_fen, attacker):
+        st = load_json(cls.path_for(root_fen, attacker), None)
+        if not st or st.get("finished"):
+            return None
+        c = cls.__new__(cls)
+        c.path, c.state = cls.path_for(root_fen, attacker), st
+        return c
+
+    def save(self):
+        os.makedirs(CAMPAIGNS_DIR, exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f)
+        os.replace(tmp, self.path)
+
+    @property
+    def pieces(self):
+        return self.state["pieces"]
+
+    def _attacker_word(self):
+        return self.state["attacker"].lower()
+
+    def _defender_word(self):
+        return "black" if self.state["attacker"] == "White" else "white"
+
+    def counts(self):
+        c = {}
+        for p in self.pieces.values():
+            c[p["status"]] = c.get(p["status"], 0) + 1
+        return c
+
+    def verdict_lines(self):
+        return {k: (v[0], v[1], v[2]) for k, v in self.state["verdicts"].items()}
+
+    def line_to(self, k):
+        """The moves from the starting position to a piece."""
+        parts = []
+        while k is not None:
+            p = self.pieces[k]
+            if p["via"]:
+                parts.append(p["via"])
+            k = p["parent"]
+        return " ".join(reversed(parts))
+
+    def next_piece(self):
+        """The piece to search next: a split piece whose pieces are all won (to close it), else
+        the next one waiting, depth first. None when there's nothing left to do."""
+        if self.state["finished"]:
+            return None
+        ready = [k for k, p in self.pieces.items() if p["status"] == "split"
+                 and all(self.pieces[c]["status"] == "won" for c in p["children"])]
+        if ready:
+            return max(ready, key=lambda k: self.pieces[k]["depth"])
+        st = self.state["stack"]
+        while st:  # (it stays on the stack until its search has ended: a stopped one is searched again)
+            p = self.pieces.get(st[-1])
+            if p and p["status"] == "todo":
+                return st[-1]
+            st.pop()
+        return None
+
+    def _unstack(self, k):
+        self.state["stack"] = [x for x in self.state["stack"] if x != k]
+
+    def won(self, k, mate, proof=None, by="provari"):
+        p = self.pieces[k]
+        self._unstack(k)
+        p.update(status="won", mate=mate, proof=proof, by=by)
+        self.state["verdicts"][k] = [p["fen"], self._attacker_word(), mate]
+        if k == self.state["root"]:
+            self.state.update(finished=True, result="won")
+        self.save()
+
+    def _drop_below(self, k):
+        """A position's split is no longer needed (its move was refuted): its pieces that aren't
+        won are dropped, recursively. Won ones stay won: their verdicts still hold."""
+        for c in self.pieces[k]["children"]:
+            cp = self.pieces[c]
+            if cp["status"] in ("todo", "split", "trying") and cp["parent"] == k:
+                self._drop_below(c)
+                cp["status"] = "dropped"
+        self.pieces[k]["children"] = []
+
+    def held(self, k):
+        """provari proved the defender holds this piece: the move above it is refuted."""
+        p = self.pieces[k]
+        self._unstack(k)
+        p["status"] = "held"
+        self.state["verdicts"][k] = [p["fen"], self._defender_word(), None]
+        parent = p["parent"]
+        if parent is None:
+            # with doubtful verdicts about, a 'no win' may only mean none was found in the lines tried
+            self.state.update(finished=True, result="not found" if self.state.get("doubtful") else "held")
+        else:
+            self._drop_below(parent)
+            pp = self.pieces[parent]
+            pp.update(status="todo", tries=0)
+            self.state["stack"].append(parent)
+        self.save()
+
+    def split(self, k, move, defences, open_sans):
+        """Split a piece by its partial proof: `move` the attacker's move it played (None where the
+        defender is to move), `defences` [(san, moves)], `open_sans` the defences not yet proven.
+        The proven ones become verdicts; the open ones, pieces. Returns how many pieces it made."""
+        p = self.pieces[k]
+        self._unstack(k)
+        b = chess.variant.AtomicBoard(p["fen"])
+        via = ""
+        if move:
+            mv = b.parse_san(move)
+            via = (f"{b.fullmove_number}. " if b.turn == chess.WHITE else f"{b.fullmove_number}... ") + b.san(mv)
+            b.push(mv)
+        made, children = [], []
+        for san, moves in defences:
+            bb = b.copy()
+            try:
+                r = bb.parse_san(san)
+            except ValueError:
+                continue
+            rsan = bb.san(r)
+            bb.push(r)
+            ck, cfen = pos_key(bb.fen()), bb.fen()
+            if san not in open_sans:
+                if ck not in self.state["verdicts"]:
+                    self.state["verdicts"][ck] = [cfen, self._attacker_word(), moves]
+                continue
+            cp = self.pieces.get(ck)
+            if cp is None or cp["status"] in ("dropped", "todo"):
+                cp = {"fen": cfen, "parent": k, "via": (via + " " if via else "") + rsan, "status": "todo",
+                      "mate": None, "proof": None, "tries": 0, "children": [], "depth": p["depth"] + 1,
+                      "bound": moves}
+                self.pieces[ck] = cp
+                made.append(ck)
+            children.append(ck)
+        p.update(status="split", children=children, move=move)
+        # the easiest last on the stack, so it comes first
+        for ck in sorted(made, key=lambda c: -(self.pieces[c]["bound"] or 0)):
+            self.state["stack"].append(ck)
+        self.save()
+        return len(made)
+
+    def minutes_for(self, k):
+        return self.state["minutes"] * (2 ** self.pieces[k].get("extend", 0))
+
+    def extend(self, k):
+        """A search that ran out of time: search this piece again for longer, if it may. True if so."""
+        p = self.pieces[k]
+        if p["depth"] == 0 or p.get("extend", 0) >= self.EXTEND:
+            return False
+        p["extend"] = p.get("extend", 0) + 1
+        self.save()
+        return True
+
+    def too_deep(self, k):
+        return self.pieces[k]["depth"] >= self.MAX_DEPTH
+
+    def abandon(self, k):
+        """Give up a line that went too deep: the position above it is searched again, this piece
+        taken as one the attacker shouldn't head for (a doubtful verdict: it only steers the search,
+        a proof never rests on it)."""
+        p = self.pieces[k]
+        self._unstack(k)
+        p["status"] = "abandoned"
+        self.state["verdicts"][k] = [p["fen"], self._defender_word(), None]
+        self.state["doubtful"] = self.state.get("doubtful", 0) + 1
+        parent = p["parent"]
+        self._drop_below(parent)
+        self.pieces[parent].update(status="todo", tries=0)
+        self.state["stack"].append(parent)
+        self.save()
+
+    def failed(self, k, why):
+        """A search of a piece ended with nothing to go on (no partial proof to split)."""
+        p = self.pieces[k]
+        p["tries"] += 1
+        p["last_problem"] = why
+        if p["tries"] >= self.TRIES:
+            if p["parent"] is not None:
+                self.save()
+                return self.abandon(k)
+            self._unstack(k)
+            p["status"] = "given up"
+            self.state.update(finished=True, result="gave up")
+        self.save()
+
 CRED_TARGET = "ProvariSolver/AtomicDB"
 
 
@@ -2293,12 +2521,51 @@ class ShareJob(threading.Thread):
             self.kids[k] = got
         return got
 
+    def _finished_parts(self):
+        """A partial proof's finished parts: the highest positions below which every line is
+        proven (provari marks them 'mate in N'), each a proof AtomicDB can re-solve on its own,
+        though the starting position isn't proven yet. Lines a verdict from outside ends (which
+        AtomicDB has already) and lines left open are not shared."""
+        root = self.tree.root
+        tops, seen, stack = [], {pos_key(root.fen)}, [root]
+        while stack:
+            n = stack.pop()
+            c = (n.comment or "").strip()
+            if c == "open" or proof_note(c) == "outside":
+                continue  # (an 'open, at least N' position has open lines below it: look further down)
+            if n is not root and c.startswith("mate in"):
+                # Short ones aren't worth a request each: the workers settle them in passing, when
+                # they search the positions above (as AtomicDB is asked to elsewhere).
+                if n.value > self.LIGHT:
+                    tops.append(n)
+                continue
+            for _, c in self._kids(n):
+                ck = pos_key(c.fen)
+                if ck not in seen:
+                    seen.add(ck)
+                    stack.append(c)
+        tops.sort(key=lambda n: -n.value)  # the longest first: those matter most
+        return tops
+
+    def _visit_all(self):
+        """Visit the share's starting positions: a proof's start, or a partial proof's finished
+        parts. 'solved' once every one is."""
+        results = [self._visit(t, None) for t in self.tops]
+        if all(r == "solved" for r in results):
+            return "solved"
+        for r in ("conflict", "waiting"):
+            if r in results:
+                return r
+        return "open"
+
     def _plan(self):
         """Count the positions the share needs: every proof position down to the ones of mate in
         <= reach (whose own subtrees AtomicDB's workers search by themselves)."""
         root = self.tree.root
         self.canon[pos_key(root.fen)] = root
-        self.planned, stack = {pos_key(root.fen)}, [root]
+        self.tops = self._finished_parts() if self.tree.partial else [root]
+        self.top_keys = {pos_key(t.fen) for t in self.tops}
+        self.planned, stack = {pos_key(t.fen) for t in self.tops}, list(self.tops)
         while stack:
             n = stack.pop()
             if n.value > self.reach:
@@ -2321,15 +2588,16 @@ class ShareJob(threading.Thread):
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(max(old, 20000))
         try:
-            self.levels = longest(root)
+            self.levels = max((longest(t) for t in self.tops), default=0)
         finally:
             sys.setrecursionlimit(old)
         self.total = len(self.planned)
-        self.emit(plan=self.total, length=self.tree.length)
+        self.emit(plan=self.total, length=self.tree.length,
+                  parts=len(self.tops) if self.tree.partial else None)
 
     def _progress(self):
         # positions still needed: the planned ones reachable from the start without passing a solved one
-        left, stack, seen = 0, [self.tree.root], {pos_key(self.tree.root.fen)}
+        left, stack, seen = 0, list(self.tops), {pos_key(t.fen) for t in self.tops}
         while stack:
             n = stack.pop()
             k = pos_key(n.fen)
@@ -2370,7 +2638,7 @@ class ShareJob(threading.Thread):
         self.deferred_parents, self.absent, self.to_send_keys = set(), set(), set()
         self.known_deep = 0
         self.seen = {}
-        self.root_status = self._visit(self.tree.root, None)
+        self.root_status = self._visit_all()
         if self.known_deep and not self.dry_run:
             self.log(f"Skipped {self.known_deep} position{'s' if self.known_deep != 1 else ''} AtomicDB has already "
                      f"searched at {self.NODES_PER_REQUEST // 1_000_000}M or more without solving; "
@@ -2382,7 +2650,11 @@ class ShareJob(threading.Thread):
                      f"{'them' if self.splits_now != 1 else 'it'}.")
         if self.root_status == "solved":
             self.state["finished"] = True
-            self.log("AtomicDB has re-solved the starting position. The share is complete.")
+            if self.tree.partial:
+                self.log(f"AtomicDB has re-solved all {len(self.tops):,} finished parts of the partial proof. "
+                         "The share is complete.")
+            else:
+                self.log("AtomicDB has re-solved the starting position. The share is complete.")
             return
         mine = sum(1 for k in self.pending if k in self.state["requested"])
         cap = getattr(self.client, "queue_cap", 10000) or 10000
@@ -2572,7 +2844,7 @@ class ShareJob(threading.Thread):
             self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
             self.deferred_parents, self.to_send_keys = set(), set()
             self.seen = {}
-            self._visit(self.tree.root, None)
+            self._visit_all()
             bottom_now = len(self.to_send)
             self.mode, self.offline = saved, was_offline
             upper = True
@@ -2606,7 +2878,7 @@ class ShareJob(threading.Thread):
         """A short defence waits until its parent has been analysed (that often settles it). A
         position lines transpose into has several parents: it waits only while none of them has."""
         parents = self.parents.get(k)
-        if not parents or node.value > self.LIGHT or node.turn_before == self.att:
+        if not parents or k in self.top_keys or node.value > self.LIGHT or node.turn_before == self.att:
             return False
         return not any(p in self.light_ok for p in parents)
 
@@ -2694,6 +2966,8 @@ class App:
         self.rec = None
         self.banner_kind = "info"
         self.chain = None          # state of a "keep looking for shorter wins" search
+        self.campaign = None       # a "solve in pieces" campaign under way (PiecesCampaign)
+        self.campaign_q = queue.Queue()
         try:  # the moves and variations from last time (deleted only by you)
             self.game = GameModel.from_json(load_json(GAME_FILE, {})) if os.path.isfile(GAME_FILE) \
                 else GameModel(START_FEN)
@@ -2760,6 +3034,8 @@ class App:
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
         self.v_adb_partner = tk.BooleanVar(value=bool(s.get("adb_partner", False)))
         self.v_adb_pace = tk.BooleanVar(value=bool(s.get("adb_pace", True)))
+        self.v_pieces = tk.BooleanVar(value=bool(s.get("pieces", False)))
+        self.v_piece_minutes = tk.StringVar(value=str(s.get("piece_minutes", 20)))
         global REQUEST_PACE
         REQUEST_PACE = RequestPace(self._adb_client)
         REQUEST_PACE.enabled = self.v_adb_pace.get()
@@ -3197,6 +3473,26 @@ class App:
                          "Best with no time limit. Needs your AtomicDB account (AtomicDB tab) and the provari\n"
                          "that comes with this app. At most 1,000 requests wait at a time (AtomicDB tab, Options).")
         solve.grid(row=1, column=2, sticky="w", pady=(8, 0), padx=(0, 16))
+        pieces = ttk.Checkbutton(opts, text="Solve in pieces", variable=self.v_pieces,
+                                 style="Switch.TCheckbutton")
+        pieces.grid(row=2, column=0, sticky="w", pady=(8, 0))
+        pm = ttk.Frame(opts)
+        pm.grid(row=2, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(pm, text="Search each piece for up to").pack(side="left")
+        pms = ttk.Spinbox(pm, textvariable=self.v_piece_minutes, from_=1, to=600, width=5)
+        pms.pack(side="left", padx=(6, 4))
+        ttk.Label(pm, text="minutes before splitting it").pack(side="left")
+        tip = ("For positions too big for one search on this PC. provari searches the position for a while;\n"
+               "if it doesn't win, its partial proof shows the move it was working on and the replies it had\n"
+               "already proven. The replies left become pieces, each searched on its own with all the memory\n"
+               "(and split again if it's still too big). A piece won is shared with AtomicDB at once and\n"
+               "handed to the searches above it, so once all of a position's pieces are won, its own search\n"
+               "only needs the top of the tree. If provari proves a piece can't be won, the move above it\n"
+               "is dropped and another is searched.\n\n"
+               "Best together with Work with AtomicDB. Stop pauses it; Solve on the same position carries on.\n"
+               "Needs the provari that comes with this app.")
+        Tooltip(pieces, tip)
+        Tooltip(pms, tip)
         Tooltip(solve, lambda: "provari takes the positions AtomicDB already declares won as true, and stops "
                                "searching\nwherever a line reaches one, so lines AtomicDB has solved cost nothing.\n"
                                f"It looks up {self.v_adb_lookups.get()} positions near this one first (set on the "
@@ -3389,6 +3685,38 @@ class App:
         ttk.Label(hb, text="Double-click a row to load its position (and proof).", style="Hint.TLabel").pack(side="left")
         ttk.Button(hb, text="Clear list", command=self.clear_history).pack(side="right")
         self._refresh_history()
+
+        # Queue tab: positions solved one after another, unattended
+        tab_q = ttk.Frame(nb, padding=8)
+        nb.add(tab_q, text="  Queue  ")
+        tab_q.rowconfigure(1, weight=1)
+        tab_q.columnconfigure(0, weight=1)
+        ttk.Label(tab_q, text="Positions solved one after another with the settings on the left (Solve in pieces, "
+                              "Work with AtomicDB...), each win shared with AtomicDB. Leave it running overnight.",
+                  style="Hint.TLabel", wraplength=700, justify="left").grid(row=0, column=0, columnspan=2,
+                                                                           sticky="w", pady=(0, 6))
+        self.qtree = ttk.Treeview(tab_q, columns=("n", "status", "fen"), show="headings", height=4)
+        for col, w, label in (("n", 36, "#"), ("status", 260, "Status"), ("fen", 420, "Position")):
+            self.qtree.heading(col, text=label, anchor="w")
+            self.qtree.column(col, width=w, stretch=(col == "fen"))
+        self.qtree.grid(row=1, column=0, sticky="nsew")
+        qs = ttk.Scrollbar(tab_q, orient="vertical", command=self.qtree.yview)
+        qs.grid(row=1, column=1, sticky="ns")
+        self.qtree.configure(yscrollcommand=qs.set)
+        qb = ttk.Frame(tab_q)
+        qb.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(qb, text="Add this position", command=self.queue_add_current).pack(side="left")
+        ttk.Button(qb, text="Add FENs...", command=self.queue_add_many).pack(side="left", padx=(6, 0))
+        ttk.Button(qb, text="Remove", command=self.queue_remove).pack(side="left", padx=(6, 0))
+        ttk.Button(qb, text="Clear finished", command=self.queue_clear_done).pack(side="left", padx=(6, 0))
+        self.btn_queue = ttk.Button(qb, text="Start queue", style="Accent.TButton", command=self.queue_toggle)
+        self.btn_queue.pack(side="right")
+        self.queue = load_json(QUEUE_FILE, [])
+        for item in self.queue:
+            if item.get("status") == "running":
+                item["status"] = "waiting"  # the app was closed during it: it starts again
+        self.queue_running = False
+        self._refresh_queue()
 
         # Settings tab
         tab_s = ttk.Frame(nb, padding=10)
@@ -4560,6 +4888,8 @@ class App:
         self.save_settings()
         self.nb.select(0)
         self.write_log("")
+        if self.v_pieces.get():
+            return self._campaign_start(fen)
         self.write_log(f"Proving  {fen}", "head")
         feats = provari_features(exe)
         self.job["partial"] = self._partial_mode() != "never" and "--partial" in feats
@@ -4583,7 +4913,9 @@ class App:
         j = self.job
         seconds, unlimited, who, memory = j["seconds"], j["unlimited"], j["who"], j["memory"]
         if self._launch_prove(most):
-            if unlimited:
+            if j.get("campaign") and self.campaign is not None:
+                self.set_banner(*self.campaign_banner)
+            elif unlimited:
                 self.set_banner(f"Searching for a forced win for {who}...  (no time limit)", "run",
                                 "Runs until it finds a win, proves there is none, or fills its memory "
                                 f"({_gb(memory)}). Press Stop to end it sooner.")
@@ -4632,6 +4964,10 @@ class App:
         self.prep = None
         self._busy(False)
         if cancelled:
+            if self.campaign is not None:
+                self.campaign = None
+                self.write_log("Solve in pieces paused. Press Solve on the same position to carry on.", "warn")
+            self._queue_done("", stopped=True)
             self.set_banner("Stopped before the search started.", "warn")
             self.set_status("Ready")
             self.chain = None
@@ -4642,6 +4978,14 @@ class App:
             return self._start_prove(most)
         res, solve = m[1], m[3]
         who = self.job["who"]
+        if self.job.get("campaign") and self.campaign is not None:
+            row = res["row"] or {}
+            if row.get("status") == ("WHITE_WIN" if who == "White" else "BLACK_WIN"):
+                k = self.job["campaign"]
+                mate = f" (mate in {res['ceiling']})" if res["ceiling"] else ""
+                self.write_log(f"AtomicDB has already solved this piece{mate}.", "good")
+                self.campaign.won(k, res["ceiling"], by="AtomicDB")
+                return self._campaign_next()
         if solve:  # the search goes on looking things up where it works (LiveLookups)
             self.job["found"], self.job["looked"], self.job["live"] = res["found"], res["looked"], True
         row = res["row"]
@@ -4651,7 +4995,7 @@ class App:
             st = row.get("status")
             self.write_log(f"AtomicDB: {st.replace('_', ' ').lower() if st else 'unknown'}"
                            + (f" (mate in {res['ceiling']})" if res["ceiling"] else ""), "cmd")
-        if self.v_adb_ceiling.get():
+        if self.v_adb_ceiling.get() and not self.job.get("campaign"):  # (a piece's no-win must be a real one)
             c = res["ceiling"]
             if c:
                 if most is None or c < most:
@@ -4666,6 +5010,190 @@ class App:
                            "It keeps looking positions up during the search, along the line provari is "
                            "working on.", "good")
         self._start_prove(most)
+
+    # ---- solve in pieces (PiecesCampaign) ----
+
+    def _campaign_start(self, fen):
+        exe = self.exe()
+        feats = provari_features(exe)
+        if "--outside" not in feats or "--partial" not in feats:
+            self.write_log("Solve in pieces needs the provari that comes with Provari Solver (it knows --outside "
+                           "and --partial); this one doesn't.", "err")
+            self.set_banner("Solve in pieces needs the provari that comes with this app.", "warn")
+            return
+        try:
+            minutes = max(0.1, float(self.v_piece_minutes.get()))
+        except ValueError:
+            messagebox.showwarning(APP_NAME, "Minutes a piece must be a number.")
+            return
+        who = self.job["who"]
+        c = PiecesCampaign.load(fen, who)
+        if c is not None:
+            c.state["minutes"] = minutes
+            n = c.counts()
+            self.write_log(f"Solving in pieces, carrying on: {n.get('won', 0)} piece{'s' if n.get('won', 0) != 1 else ''} "
+                           f"won, {n.get('todo', 0)} waiting, {n.get('split', 0)} split; "
+                           f"{len(c.state['verdicts']):,} positions settled so far.", "head")
+        else:
+            c = PiecesCampaign(fen, who, minutes)
+            c.save()
+            self.write_log(f"Solving in pieces: {fen}  ({who} to win; up to {minutes} min a piece)", "head")
+        self.campaign = c
+        self.campaign_base = {k: self.job[k] for k in ("exe", "threads", "memory", "tb")}
+        self.chain = None
+        self._campaign_next()
+
+    def _campaign_next(self):
+        c = self.campaign
+        if c is None:
+            return
+        k = c.next_piece()
+        if k is None:
+            return self._campaign_end()
+        p = c.pieces[k]
+        c.state["searches"] += 1
+        c.save()
+        n = c.counts()
+        line = c.line_to(k)
+        closing = p["status"] == "split"
+        what = ("the starting position" if k == c.state["root"] else f"after {line}")
+        self.write_log("")
+        self.write_log(f"Piece: {what}" + (" - closing it, its pieces are all won" if closing else
+                                           f" (depth {p['depth']}" + (f", at least {p['bound']} moves" if p.get('bound') else "")
+                                           + ")") + f"   [won {n.get('won', 0)}, waiting {n.get('todo', 0) + (0 if closing else -1)}]",
+                       "head")
+        j = dict(self.campaign_base)
+        who = c.state["attacker"]
+        j.update(fen=p["fen"], seconds=float(c.minutes_for(k) * 60), unlimited=False, shorten=False,
+                 attacker=who, who=who, campaign=k)
+        self.job = j
+        feats = provari_features(j["exe"])
+        j["partial"] = True
+        j["partner"] = self.v_adb_partner.get() and "--outside" in feats
+        if j["partner"] and not (self.adb_user and self.adb_pass):
+            j["partner"] = False
+        self.campaign_banner = (
+            f"Solving in pieces - {what}" + (" (closing it)" if closing else ""), "run",
+            f"Each piece gets up to {c.state['minutes']} min. Pieces won: {n.get('won', 0)}, "
+            f"waiting: {max(0, n.get('todo', 0) - (0 if closing else 1))}. Stop pauses; Solve carries on.")
+        if self.v_adb_ceiling.get() or self.v_adb_solve.get() or j["partner"]:
+            self._atomicdb_first(None, feats)
+        else:
+            self._start_prove(None)
+
+    def _campaign_result(self, stopped, proof, mate, nowin, partial, rc, both, full=False):
+        c = self.campaign
+        k = (self.job or {}).get("campaign")
+        if c is None or k is None or k not in c.pieces:
+            return
+        if stopped:
+            c.save()
+            self.campaign = None
+            self.write_log("Solve in pieces paused. Press Solve on the same position to carry on.", "warn")
+            self._queue_done("", stopped=True)
+            self.set_banner("Solve in pieces paused - press Solve on the same position to carry on.", "warn")
+            return
+        if proof:
+            c.won(k, mate, proof)
+            self.write_log(f"Piece won: {c.line_to(k) or 'the starting position'} - {mate} moves.", "good")
+            if not self.job.get("partner") and self.adb_user and self.adb_pass:
+                self._partner_share(proof)  # to AtomicDB at once
+            return self._campaign_next()
+        if nowin:
+            c.held(k)
+            if k == c.state["root"]:
+                return self._campaign_next()
+            self.write_log("provari proved this piece can't be won: the move above it is dropped, and "
+                           "the position above is searched for another.", "warn")
+            return self._campaign_next()
+        if partial and not full and c.extend(k):
+            self.write_log(f"Out of time, not memory: searching this piece again for "
+                           f"{c.minutes_for(k):g} minutes before splitting it.", "cmd")
+            return self._campaign_next()
+        if partial and c.too_deep(k):
+            c.abandon(k)
+            self.write_log(f"This line has gone {c.MAX_DEPTH} pieces deep without a win: it's given up, and the "
+                           "position above it is searched for another move.", "warn")
+            return self._campaign_next()
+        if partial and os.path.isfile(partial):
+            exe, tb = self.campaign_base["exe"], self.campaign_base["tb"]
+            self.set_status("Reading the partial proof to split it...")
+
+            def work():
+                try:
+                    r = subprocess.run([exe, "line", partial, *tb], capture_output=True, text=True,
+                                       timeout=1800, **({"creationflags": 0x08000000} if IS_WIN else {}))
+                    lines = [x for x in r.stdout.splitlines() if x.startswith("{")]
+                    shown = json.loads(lines[-1]) if lines else None
+                    err = (r.stderr or r.stdout).strip()[-300:]
+                except Exception as e:  # noqa
+                    shown, err = None, str(e)
+                self.campaign_q.put(lambda: self._campaign_split(k, partial, shown, err))
+            threading.Thread(target=work, daemon=True).start()
+            return
+        why = "the search ended with nothing to split" if rc == 0 else "provari reported a problem"
+        c.failed(k, why)
+        self.write_log(f"This piece's search ended with nothing to go on ({why}).", "err")
+        self._campaign_next()
+
+    def _campaign_split(self, k, partial, shown, err):
+        c = self.campaign
+        if c is None:
+            return
+        if not shown or "defences" not in shown:
+            c.failed(k, f"its partial proof couldn't be read: {err}")
+            self.write_log(f"The partial proof couldn't be read ({err}).", "err")
+            return self._campaign_next()
+        defences = [(d[0], d[1]) for d in shown["defences"]]
+        if "open_defences" in shown:
+            open_sans = set(shown["open_defences"])
+        else:  # an older provari: take every defence as open (those proven are quick to win again)
+            open_sans = {d[0] for d in defences}
+        made = c.split(k, shown.get("move"), defences, open_sans)
+        proven = len(defences) - len([d for d in defences if d[0] in open_sans])
+        mv = shown.get("move")
+        self.write_log(f"Split{f' after {mv}' if mv else ''}: {made} new piece{'s' if made != 1 else ''}, "
+                       f"{proven} repl{'ies' if proven != 1 else 'y'} already proven (kept as settled).", "good")
+        if self.adb_user and self.adb_pass and proven:
+            # what the partial proof did prove goes to AtomicDB too
+            rec = self._rec(partial)
+            try:
+                rec["confirmed"] = (self.v_adb_mode.get(), int(self.v_adb_reach.get()))
+            except ValueError:
+                rec["confirmed"] = (self.v_adb_mode.get(), 12)
+            self.share_start(preview=False, proof=partial)
+        self._campaign_next()
+
+    def _campaign_end(self):
+        c = self.campaign
+        self.campaign = None
+        if c is None:
+            return
+        st = c.state
+        root = c.pieces[st["root"]]
+        took = fmt_duration(time.time() - st["started"])
+        if st["result"] == "won":
+            self.set_banner(f"\u2714  Solved in pieces: {st['attacker']} wins"
+                            + (f" within {root['mate']} moves" if root.get("mate") else ""), "win",
+                            f"{st['searches']} searches over {took}; every piece was shared with AtomicDB.")
+            if root.get("proof"):
+                self.set_proof(root["proof"])
+            self.write_log(f"Solved in pieces after {st['searches']} searches ({took}).", "good")
+        elif st["result"] == "held":
+            self.set_banner(f"\u2716  provari proved {st['attacker']} has no win here.", "lose")
+        elif st["result"] == "not found":
+            self.set_banner("Solve in pieces found no win in the lines it tried.", "warn",
+                            "Some lines went too deep and were given up, so this isn't a proof that there is "
+                            "no win. Pieces won stay settled (and shared).")
+        else:
+            bad = [p for p in c.pieces.values() if p["status"] == "given up"]
+            why = bad[0].get("last_problem") if bad else "nothing left to try"
+            self.set_banner("Solve in pieces stopped: a piece could not be split further.", "warn",
+                            f"{why}. Pieces won so far stay settled (and shared).")
+        self._add_history(f"Solve in pieces: {st['result']}", root.get("proof"))
+        self.set_status("Ready")
+        self._queue_done(f"Solve in pieces: {st['result']}"
+                         + (f" (within {root['mate']} moves)" if st["result"] == "won" and root.get("mate") else ""))
 
     def _partner_share(self, proof):
         """Work with AtomicDB, the end: share the win so that AtomicDB re-solves the position itself."""
@@ -4742,14 +5270,19 @@ class App:
             args += ["--most", str(most)]
         if j["shorten"] and not j["unlimited"]:
             args.append("--shorten")
-        if j.get("live"):
-            # every verdict so far, those found during earlier searches of a chain too
+        pieces = self.campaign.verdict_lines() if (self.campaign is not None and j.get("campaign")) else {}
+        if j.get("live") or pieces:
+            # every verdict so far, those found during earlier searches of a chain too, and the pieces
+            # a 'solve in pieces' campaign has settled (provari's own, with their moves: they win over
+            # AtomicDB's for the same position)
             os.makedirs(CACHE_DIR, exist_ok=True)
             path = j.get("outside") or os.path.join(
                 CACHE_DIR, "atomicdb-verdicts-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt")
+            verdicts = dict(j.get("found") or {}) if j.get("live") else {}
+            verdicts.update(pieces)
             with open(path, "w", encoding="utf-8") as f:
-                f.write("# positions AtomicDB declares won: FEN, winner, attacker moves if known\n")
-                for vf, w, n in list(j["found"].values()):
+                f.write("# positions declared won: FEN, winner, attacker moves if known\n")
+                for vf, w, n in list(verdicts.values()):
                     f.write(verdict_line(vf, w, n) + "\n")
             j["outside"] = path
             args += ["--outside", path]
@@ -4981,6 +5514,116 @@ class App:
             save_json(HISTORY_FILE, self.history)
             self._refresh_history()
 
+    # ---- queue: positions solved one after another
+    def _refresh_queue(self):
+        self.qtree.delete(*self.qtree.get_children())
+        for i, q in enumerate(self.queue):
+            st = {"waiting": "waiting", "running": "▶ solving..."}.get(q.get("status"), q.get("result") or q.get("status"))
+            self.qtree.insert("", "end", iid=str(i), values=(i + 1, st, q["fen"]))
+        save_json(QUEUE_FILE, self.queue)
+        self.btn_queue.configure(text="Stop queue" if self.queue_running else "Start queue")
+
+    def _queue_add(self, fens):
+        added = 0
+        for fen in fens:
+            fen = fen.strip()
+            if not fen or fen.startswith("#"):
+                continue
+            problem = self._position_problem(fen)
+            if problem:
+                messagebox.showwarning(APP_NAME, f"Not added: {fen}\n\n{problem}")
+                continue
+            self.queue.append({"fen": fen, "status": "waiting", "added": time.time()})
+            added += 1
+        self._refresh_queue()
+        return added
+
+    def queue_add_current(self):
+        self._queue_add([self.current_fen()])
+
+    def queue_add_many(self):
+        win = tk.Toplevel(self.root)
+        win.title("Add positions to the queue")
+        win.transient(self.root)
+        ttk.Label(win, text="One FEN per line:").pack(anchor="w", padx=10, pady=(10, 4))
+        txt = tk.Text(win, width=90, height=12)
+        txt.pack(fill="both", expand=True, padx=10)
+
+        def ok():
+            n = self._queue_add(txt.get("1.0", "end").splitlines())
+            win.destroy()
+            self.set_status(f"Added {n} position{'s' if n != 1 else ''} to the queue.")
+        ttk.Button(win, text="Add", style="Accent.TButton", command=ok).pack(anchor="e", padx=10, pady=10)
+
+    def queue_remove(self):
+        for iid in sorted((int(x) for x in self.qtree.selection()), reverse=True):
+            if self.queue[iid].get("status") != "running":
+                del self.queue[iid]
+        self._refresh_queue()
+
+    def queue_clear_done(self):
+        self.queue = [q for q in self.queue if q.get("status") in ("waiting", "running")]
+        self._refresh_queue()
+
+    def queue_toggle(self):
+        if self.queue_running:
+            self.queue_running = False
+            self._refresh_queue()
+            self.write_log("The queue stops after the position it's on (press Stop to end that one now).", "warn")
+            return
+        if not any(q.get("status") == "waiting" for q in self.queue):
+            messagebox.showinfo(APP_NAME, "The queue has no positions waiting. Add some first.")
+            return
+        if self.runner.busy or self.prep is not None or self.campaign is not None:
+            messagebox.showinfo(APP_NAME, "A search is running: the queue can start once it has finished.")
+            return
+        self.queue_running = True
+        self._refresh_queue()
+        self._queue_next()
+
+    def _queue_next(self):
+        if not self.queue_running:
+            return
+        item = next((q for q in self.queue if q.get("status") == "waiting"), None)
+        if item is None:
+            self.queue_running = False
+            self._refresh_queue()
+            self.write_log("The queue is finished.", "good")
+            return
+        if self.mode == "edit":
+            self._leave_edit()
+        if self.mode == "proof":
+            self.close_proof()
+        try:
+            self.new_game(item["fen"])
+        except ValueError as e:
+            item.update(status="failed", result=f"bad position: {e}")
+            return self._queue_next()
+        item.update(status="running", started=time.time())
+        self._refresh_queue()
+        self.write_log("")
+        self.write_log(f"Queue: position {self.queue.index(item) + 1} of {len(self.queue)}", "head")
+        self.solve()
+        if not (self.runner.busy or self.prep is not None or self.campaign is not None):
+            # it didn't start (a setting or sign-in problem): the queue stops here
+            item.update(status="waiting")
+            self.queue_running = False
+            self._refresh_queue()
+
+    def _queue_done(self, result, stopped=False):
+        """The search (or campaign) for the queue's current position has ended."""
+        item = next((q for q in self.queue if q.get("status") == "running"), None)
+        if item is None:
+            return
+        if stopped:
+            item["status"] = "waiting"  # stopped by hand: it stays in the queue, and the queue stops
+            self.queue_running = False
+        else:
+            item.update(status="done", result=result, finished=time.time())
+        self._refresh_queue()
+        if self.queue_running:
+            self.root.after(3000, self._queue_next)
+
     # ---- process output
     def _poll(self):
         try:
@@ -5019,6 +5662,12 @@ class App:
         try:
             while True:
                 self._prep_event(self.prep_q.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                fn = self.campaign_q.get_nowait()
+                fn()
         except queue.Empty:
             pass
         if self.live is not None:
@@ -5150,8 +5799,9 @@ class App:
                                 part_note or f"provari: {why}")
                 self.write_log(f"The win was found, but no proof was written: {why}", "err")
             result = head if proof else head + " (no proof written)"
-            if proof and self.job and self.job.get("partner"):
-                self.root.after(500, lambda p=proof: self._partner_share(p))
+            if proof and self.job and (self.job.get("partner") or (self.queue_running and self.adb_user
+                                                                    and self.adb_pass and not self.job.get("campaign"))):
+                self.root.after(500, lambda p=proof: self._partner_share(p))  # (a queue shares every win)
             if proof:
                 self.set_proof(proof)
                 self.write_log(f"Proof saved: {proof}   (Proof tab: verify / explore / PGN)", "good")
@@ -5185,6 +5835,12 @@ class App:
             result += "  (partial proof)"
         self._add_history(result, proof or partial)  # stopped runs are kept in the history too
         self.set_status("Ready")
+        if not (self.job and self.job.get("campaign")):
+            self._queue_done(result, stopped)
+        if self.campaign is not None and self.job and self.job.get("campaign"):
+            mate = int(m_len.group(1)) if (m_win and m_len) else None
+            self.root.after(300, lambda: self._campaign_result(
+                stopped, proof if m_win else None, mate, bool(m_nowin), partial, rc, both, bool(m_full)))
 
     def _chain_step(self, stopped, proof, m_win, m_len, m_long, m_nowin, m_full, took):
         """One search of a 'keep looking for shorter wins' chain has ended. True if handled here."""
@@ -5228,6 +5884,7 @@ class App:
             self.write_log(f"Best proof: {c['proof']}   (Proof tab: verify / explore / PGN)", "good")
         self._add_history(f"{c['head']}  -  {result}", c.get("proof"))
         self.set_status("Ready")
+        self._queue_done(f"{c['head']}  -  {result}")
         return True
 
     def _finish_check(self, rc, both, stopped):
@@ -5303,7 +5960,8 @@ class App:
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
-             "adb_pace": self.v_adb_pace.get(),
+             "adb_pace": self.v_adb_pace.get(), "pieces": self.v_pieces.get(),
+             "piece_minutes": self.v_piece_minutes.get(),
              "partial_mode": self._partial_mode(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
              "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
@@ -5599,11 +6257,6 @@ class App:
                 return
         if self._share_alive(proof):
             return
-        if "-partial" in os.path.basename(proof):
-            messagebox.showinfo(APP_NAME, "This is a partial proof: it doesn't prove its starting position "
-                                          "yet, so there is nothing for AtomicDB to re-solve from it.\n\n"
-                                          "Share the proof once a search finds the win.")
-            return
         if not preview and not (self.adb_user and self.adb_pass):
             self.adb_sign_in_dialog()
             return
@@ -5792,6 +6445,11 @@ class App:
         here = proof == self.share_proof
         if "log" in m:
             self._share_log(m["log"], proof)
+        if m.get("parts"):
+            rec["partial"] = True
+            self._share_log(f"A partial proof: its starting position isn't proven yet, but {m['parts']:,} positions "
+                            "below it are, with every line under them. Those finished parts are what's shared.",
+                            proof)
         if "plan" in m:
             rec["bar"] = (rec["bar"][0], max(1, m["plan"]))
             if here:
@@ -5826,8 +6484,12 @@ class App:
             self._share_phase(proof, f"Waiting for AtomicDB's workers - next check at "
                                      f"{time.strftime('%H:%M', time.localtime(m['next_round']))}.")
         elif phase == "done":
-            self._share_phase(proof, "✔ Done: AtomicDB has re-solved this proof's starting position.")
-            self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!", proof)
+            if rec.get("partial"):
+                self._share_phase(proof, "✔ Done: AtomicDB has re-solved every finished part of this partial proof.")
+                self._share_log("✔ AtomicDB has re-solved the finished parts. Thank you for sharing!", proof)
+            else:
+                self._share_phase(proof, "✔ Done: AtomicDB has re-solved this proof's starting position.")
+                self._share_log("✔ AtomicDB has re-solved the starting position. Thank you for sharing!", proof)
             self.root.after(3000, self._trim_pgn_cache)  # its PGN export isn't needed any more
         elif phase == "previewed":
             self._share_phase(proof, "Preview finished - press Start sharing to begin.")
