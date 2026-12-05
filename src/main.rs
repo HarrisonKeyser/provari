@@ -1815,6 +1815,17 @@ mod tests {
                 .unwrap()
                 .starts_with("a partial proof")
         );
+        // Its lines say which defences are left open, as a list of moves
+        // (the ones whose lines are all proven aren't in it).
+        let shown = super::show_line(partial.to_str().unwrap(), "", &inputs, None, None).unwrap();
+        let open = shown["open_defences"]
+            .as_array()
+            .expect("open defences listed");
+        let defences = shown["defences"].as_array().unwrap();
+        assert!(!open.is_empty() && open.len() <= defences.len(), "{shown}");
+        for o in open {
+            assert!(defences.iter().any(|d| d[0] == *o), "{shown}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

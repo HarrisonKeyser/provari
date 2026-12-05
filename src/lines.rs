@@ -105,6 +105,18 @@ pub fn show(
             ]))
             .collect::<Vec<_>>()
     );
+    // A partial proof's defences whose lines aren't all proven yet.
+    if !lines.proof.walk.leaves.open.is_empty() {
+        let mut open = Vec::new();
+        for &(_, reply) in &defences {
+            let mut next = after.clone();
+            next.play_unchecked(reply);
+            if lines.proof.open_below(&next, tablebase)? {
+                open.push(SanPlus::from_move(after.clone(), reply).to_string());
+            }
+        }
+        result["open_defences"] = json!(open);
+    }
     let (longest, at_table) = lines.proof.longest_line(&pos, tablebase)?;
     let mut line = Vec::new();
     let mut here = pos.clone();
@@ -282,6 +294,18 @@ impl Proof {
             .into_iter()
             .map(|((length, _), reply)| (length, reply))
             .collect())
+    }
+
+    /// Whether a line of the proof from `pos` ends open (a partial proof's).
+    pub fn open_below(
+        &mut self,
+        pos: &Atomic,
+        tablebase: Option<&Tablebase>,
+    ) -> Result<bool, String> {
+        if !self.open(pos) {
+            return Ok(false);
+        }
+        Ok(walk::measure(pos, self.attacker, &self.moves, tablebase, &mut self.walk)?.open)
     }
 
     /// A longest line from `pos`: the proof's moves against the replies that
