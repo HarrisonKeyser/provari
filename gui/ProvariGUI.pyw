@@ -1979,6 +1979,7 @@ class ShareJob(threading.Thread):
         self.dirty = set()       # keys to ask about again next round (something below them changed)
         self.canon = {}          # key -> the one node that stands for a position (the PGN repeats transpositions)
         self.kids = {}           # key -> [(uci, node)]: a position's proof moves, each to its one node
+        self.parents = {}        # key -> keys of the positions whose proof moves lead to it
         self.seen = {}           # key -> this round's result for a position already visited
         return s
 
@@ -2065,6 +2066,7 @@ class ShareJob(threading.Thread):
             for c in node.children:
                 ck = pos_key(c._fen)
                 one = self.canon.setdefault(ck, c)
+                self.parents.setdefault(ck, set()).add(k)
                 got.append((c._move.uci(), one))
                 kept.append(one)
             node._children = kept  # the repeated copies (and everything they would read) are let go
@@ -2184,7 +2186,7 @@ class ShareJob(threading.Thread):
                      + (f" ({more} more wait their turn: at most {self.max_waiting} of this share's requests "
                         "wait in AtomicDB's queue at once - 'Most waiting at once' under Options)." if more else "."))
 
-    def _query(self, node):
+    def _query(self, node, pk=None):
         """AtomicDB's row for a position: asked again only when something below it changed, when a
         request for it finished, or every 30 rounds (others may have solved it meanwhile).  Below a
         position AtomicDB doesn't have at all, nothing is looked up: it won't have those either."""
@@ -2194,7 +2196,9 @@ class ShareJob(threading.Thread):
             self.capped_at = len(self.to_send)  # what the first round would send, as far as the preview looked
         if self.offline:  # a preview: only what was already looked up, no new lookups
             return (self.rows.get(k) or (None,))[0]
-        if node.parent is not None and pos_key(node.parent.fen) in self.absent and k not in self.dirty:
+        # (pk: the position this one was reached from this round. A node's own .parent is only the
+        # first line the PGN reached it by, which may be another position: see _kids)
+        if pk is not None and pk in self.absent and k not in self.dirty:
             self.absent.add(k)
             return None
         cached = self.rows.get(k)
@@ -2215,30 +2219,29 @@ class ShareJob(threading.Thread):
         self.to_send_keys.add(k)
         self.to_send.append((k, fen, node.value if value is None else value, kind))
 
-    def _visit(self, node, parent_row, uci=None):
+    def _visit(self, node, parent_row, uci=None, pk=None):
         """A position's state this round ("solved", "waiting", "conflict" or "open"), scheduling the
         requests it needs. Each position is visited once a round, however many lines reach it."""
         k = pos_key(node.fen)
         if k in self.seen:
             return self.seen[k]
         self.seen[k] = "open"  # (a proof has no cycles; this only guards against a bad file)
-        result = self._visit_once(node, parent_row, uci, k)
+        result = self._visit_once(node, parent_row, uci, k, pk)
         self.seen[k] = result
         return result
 
-    def _visit_once(self, node, parent_row, uci, k):
+    def _visit_once(self, node, parent_row, uci, k, pk):
         if k in self.solved:
             return "solved"
         if k in self.state["conflict"]:
             return "conflict"
         if k in self.pending:
             return "waiting"
-        row = self._query(node)
+        row = self._query(node, pk)
         status = (row or {}).get("status") or "UNKNOWN"
         if status == self.win:
             self.solved.add(k)
-            if node.parent is not None:
-                self.dirty_next.add(pos_key(node.parent.fen))
+            self.dirty_next.update(self.parents.get(k, ()))
             return "solved"
         if status not in ("UNKNOWN", self.win):
             self.state["conflict"][k] = status
@@ -2256,9 +2259,9 @@ class ShareJob(threading.Thread):
             self.known_deep += 1
         if node.value <= limit and k not in self.split:
             if req is None:
-                if self._held_back(node):
+                if self._held_back(node, k):
                     self.deferred += 1  # a short defence: its parent's analysis will likely cover it
-                    self.deferred_parents.add(pos_key(node.parent.fen))
+                    self.deferred_parents.add(pk)
                     return "open"
                 self._schedule(node, "position")
                 return "open"
@@ -2284,7 +2287,7 @@ class ShareJob(threading.Thread):
                     self.dirty_next.add(k)
                 results.append("solved")
             else:
-                results.append(self._visit(c, row, cu))
+                results.append(self._visit(c, row, cu, k))
         heavy = [r for (_, c), r in zip(kids, results) if c.value > self.LIGHT]
         light_open = any(r != "solved" for (_, c), r in zip(kids, results) if c.value <= self.LIGHT)
         if light_open and heavy and all(r == "solved" for r in heavy) and k not in self.light_ok:
@@ -2364,12 +2367,13 @@ class ShareJob(threading.Thread):
                     break
         return n
 
-    def _held_back(self, node):
-        """A short defence waits until its parent has been analysed (that often settles it)."""
-        p = node.parent
-        if p is None or node.value > self.LIGHT or node.turn_before == self.att:
+    def _held_back(self, node, k):
+        """A short defence waits until its parent has been analysed (that often settles it). A
+        position lines transpose into has several parents: it waits only while none of them has."""
+        parents = self.parents.get(k)
+        if not parents or node.value > self.LIGHT or node.turn_before == self.att:
             return False
-        return pos_key(p.fen) not in self.light_ok
+        return not any(p in self.light_ok for p in parents)
 
     def _light_ok(self, k):
         if k not in self.light_ok:
