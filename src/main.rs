@@ -886,7 +886,9 @@ fn run(
                 search.short_drops(),
             );
             let hardest = moves.is_none().then(|| search.line());
-            if moves.is_none()
+            // A win whose proof could not be written still leaves a partial
+            // proof, the positions it could not write left open.
+            if (moves.is_none() || matches!(written, Some(Err(_))))
                 && options.partial
                 && let Some(proof) = proof
                 && !is_jsonl(proof)
