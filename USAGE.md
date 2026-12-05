@@ -128,6 +128,8 @@ the memory its walks may take, 2,000 positions a MB, shared among
 proof's move, every defence with the moves it lasts, and a longest line.
 `--pgn FILE` writes the proof's tree for a PGN viewer, and `--until N` stops
 its lines once the proof wins within N moves, which keeps the tree small.
+For a partial proof, `open_defences` lists the defences whose lines are not
+all proven yet (the others' lengths are exact; theirs are lower bounds).
 
 ## Making a proof smaller
 
