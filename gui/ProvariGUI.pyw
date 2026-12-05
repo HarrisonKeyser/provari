@@ -4886,8 +4886,16 @@ class App:
                 detail = (detail + "\n" if detail else "") + (
                     f"It rests on {n_out} position{'s' if n_out != 1 else ''} AtomicDB declares won - "
                     "share it with AtomicDB so its workers can close this position.")
-            self.set_banner(f"\u2714  {head}", "win", detail)
-            result = head
+            m_err = re.search(r"^error: (.+)$", both, re.M)
+            if proof:
+                self.set_banner(f"\u2714  {head}", "win", detail)
+            else:
+                # The search proved the win, but provari couldn't write the proof out.
+                why = m_err.group(1).strip() if m_err else "provari wrote no proof file"
+                self.set_banner(f"{head} - but the proof couldn't be written.", "warn",
+                                part_note or f"provari: {why}")
+                self.write_log(f"The win was found, but no proof was written: {why}", "err")
+            result = head if proof else head + " (no proof written)"
             if proof and self.job and self.job.get("partner"):
                 self.root.after(500, lambda p=proof: self._partner_share(p))
             if proof:
