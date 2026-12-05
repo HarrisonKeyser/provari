@@ -581,8 +581,12 @@ fn win_within(
 /// order and each is made only when the ones before have not refuted the
 /// win, which the first one usually does.
 fn lost_within(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>, moves: u32) -> bool {
+    if outside_within(pos, attacker, tablebase, moves) {
+        return true;
+    }
     if moves == 0 {
-        return tablebase.is_some_and(|tables| lost_at_once(pos, attacker, tables));
+        return tablebase.is_some_and(|tables| lost_at_once(pos, attacker, tables))
+            || outside_replies(pos, attacker, tablebase);
     }
     if !open_but_moves(pos, attacker) {
         return false;
@@ -608,6 +612,9 @@ fn lost_within(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>, m
 /// of its moves: by the tables, at once, or into a position the defender is
 /// lost in within one move less.
 fn wins_within(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>, moves: u32) -> bool {
+    if outside_within(pos, attacker, tablebase, moves) {
+        return true;
+    }
     if moves == 1 {
         return wins_within_one(pos, attacker, tablebase);
     }
@@ -615,6 +622,23 @@ fn wins_within(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>, m
     judge(pos, attacker, &legal) == State::Open
         && (held_verdict(pos, tablebase) == Some(Verdict::Win)
             || win_within(pos, attacker, tablebase, moves, &legal).is_some())
+}
+
+/// Whether an outside verdict the tables carry wins this position for the
+/// attacker within `moves` of its moves: as the search settles a position
+/// with one (the search's `evaluate`), so that a short win it found through one is
+/// found again here once the proofs have dropped it. A walk ends its line at
+/// the position (`Walk::outside_win`).
+fn outside_within(
+    pos: &Position,
+    attacker: Color,
+    tablebase: Option<&Tablebase>,
+    moves: u32,
+) -> bool {
+    tablebase
+        .and_then(Tablebase::outside)
+        .and_then(|outside| outside.won(pos.hash(), attacker))
+        .is_some_and(|needed| needed <= moves)
 }
 
 /// `wins_within` in one move, which a short win's every line asks of its
@@ -653,6 +677,44 @@ fn wins_within_one(pos: &Position, attacker: Color, tablebase: Option<&Tablebase
         mover.explodes_them(&effect)
             || (!plain && mover.gives_check(m, &effect) && !moves::has_legal_move(&pos.play(m)))
             || tables.is_some_and(|tables| lost_at_once(&pos.play(m), attacker, tables))
+    }) || outside_move(pos, attacker, tablebase)
+}
+
+/// Whether the defender, to move in an open position, has only moves into
+/// positions outside verdicts win with no attacker moves (`outside_move`).
+fn outside_replies(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>) -> bool {
+    let Some(outside) = tablebase.and_then(Tablebase::outside) else {
+        return false;
+    };
+    if !open_but_moves(pos, attacker) {
+        return false;
+    }
+    let mut any = false;
+    for &reply in pos.pseudo_legal().as_slice() {
+        if !pos.legal(reply) {
+            continue;
+        }
+        any = true;
+        if outside.won(pos.play(reply).hash(), attacker) != Some(0) {
+            return false;
+        }
+    }
+    any
+}
+
+/// Whether a move of the attacker's reaches a position an outside verdict
+/// wins with no more attacker moves, as a move into the tables can: a
+/// verdict that counts no moves (AtomicDB's, when it gives no mate) settles
+/// a position with its last move.
+fn outside_move(pos: &Position, attacker: Color, tablebase: Option<&Tablebase>) -> bool {
+    let Some(outside) = tablebase.and_then(Tablebase::outside) else {
+        return false;
+    };
+    pos.pseudo_legal().as_slice().iter().any(|&m| {
+        pos.legal(m)
+            && outside
+                .won(pos.play(m).hash(), attacker)
+                .is_some_and(|needed| needed == 0)
     })
 }
 
@@ -1288,6 +1350,63 @@ mod tests {
     use crate::board::{Move, Position, from_fen};
     use crate::search::hash;
     use crate::tablebase::Tablebase;
+
+    /// A short win through an outside verdict, which the search keeps as a
+    /// short proof and drops once its proofs fill, is found again: the walk
+    /// writing such a proof met "no winning move recorded" without it.
+    #[test]
+    fn short_wins_see_outside_verdicts() {
+        use crate::outside::{Outside, Verdict};
+        let start: Atomic =
+            crate::position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let pos = Position::from_atomic(&start);
+        let white = Color::White;
+        let tables = Tablebase::none();
+        assert_eq!(short(&pos, white, Some(&tables)), None);
+        let m = legal_moves(&pos)[3];
+        let after = pos.play(m);
+        let outside = Outside::new();
+        outside.add(
+            &after.to_atomic(),
+            Verdict {
+                winner: white,
+                moves: 1,
+            },
+        );
+        let tables = Tablebase::none().with_outside(outside);
+        // The move into the verdict's position, a win of the verdict's moves
+        // and the move to it.
+        assert_eq!(short(&pos, white, Some(&tables)), Some((2, Some(m))));
+        // A defender lost to it within its moves, and not within fewer.
+        assert_eq!(short(&after, white, Some(&tables)), Some((1, None)));
+        // One the verdict needs more moves for than a short win has is not.
+        let longer = Outside::new();
+        longer.add(
+            &after.to_atomic(),
+            Verdict {
+                winner: white,
+                moves: 5,
+            },
+        );
+        let tables = Tablebase::none().with_outside(longer);
+        assert_eq!(short(&pos, white, Some(&tables)), None);
+
+        // A verdict that counts no moves (AtomicDB's, when it gives no
+        // mate), reached by the last attacker move of a short win: 1. Qh6+
+        // Bxh6 2. Bh6+ reaches it, and Black's other defences lose at once.
+        let pos = Position::from_atomic(
+            &crate::position("r4k1r/1p5p/3pp1p1/pB4b1/3P3Q/5P2/PPP1K1PP/R1B4R w - - 1 1").unwrap(),
+        );
+        assert_eq!(short(&pos, white, Some(&Tablebase::none())), None);
+        let outside = Outside::new();
+        outside
+            .add_line("r4k1r/1p5p/3pp1pB/pB6/3P4/5P2/PPP1K1PP/R6R b - - 1 2\twhite")
+            .unwrap();
+        let tables = Tablebase::none().with_outside(outside);
+        let (length, m) = short(&pos, white, Some(&tables)).unwrap();
+        assert_eq!(length, 2);
+        assert_eq!(pos.to_shakmaty(m.unwrap()).to_string(), "Qh4-h6");
+    }
 
     fn circle(pos: &Position, furthest: bool) -> Option<Move> {
         let uci = circle_move(&fen(pos), furthest)?;

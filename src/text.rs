@@ -372,6 +372,8 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
                 if outside == 1 { "" } else { "s" }
             ));
         }
+        // A win whose proof could not be written leaves a partial one.
+        partial_text(result, &mut text);
     } else if result["refuted"] == true {
         text = match number("most") {
             Some(1) => format!("{side} has no win in 1 move"),
@@ -385,21 +387,7 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
         if !line.is_empty() {
             text.push_str(&format!("\nHardest line: {}", line.join(" ")));
         }
-        if let (Some(path), Some(moves), Some(open)) = (
-            result["partial"].as_str(),
-            number("partial_moves"),
-            number("partial_open"),
-        ) {
-            text.push_str(&format!(
-                "\nPartial proof written to {path} ({} moves, {} position{} left open).",
-                short(moves),
-                short(open),
-                if open == 1 { "" } else { "s" }
-            ));
-        }
-        if let Some(error) = result["partial_error"].as_str() {
-            text.push_str(&format!("\nNo partial proof: {error}"));
-        }
+        partial_text(result, &mut text);
         if let Some([proof, disproof]) = result["root"].as_array().map(Vec::as_slice) {
             let number = |value: &Value| short(value.as_u64().unwrap_or_default());
             text.push_str(&format!(
@@ -410,6 +398,26 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
         }
     }
     text
+}
+
+/// The partial proof a search wrote, or why it wrote none, if it tried.
+fn partial_text(result: &Value, text: &mut String) {
+    let number = |key: &str| result[key].as_u64();
+    if let (Some(path), Some(moves), Some(open)) = (
+        result["partial"].as_str(),
+        number("partial_moves"),
+        number("partial_open"),
+    ) {
+        text.push_str(&format!(
+            "\nPartial proof written to {path} ({} moves, {} position{} left open).",
+            short(moves),
+            short(open),
+            if open == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(error) = result["partial_error"].as_str() {
+        text.push_str(&format!("\nNo partial proof: {error}"));
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +519,18 @@ mod tests {
             result(&shortened, &root, Color::White, None),
             "White mates in 7, shortened from 8, found in 97 ms and 3.3k nodes. \
              No shorter win exists."
+        );
+        // A win whose proof could not be written, and the partial proof
+        // written in its place.
+        let unwritten = json!({
+            "found": true, "mate": 8, "first_mate_ms": 41, "nodes": 1243, "ms": 50,
+            "error": "no winning move recorded for ...", "partial": "win-partial.pvr",
+            "partial_moves": 30, "partial_open": 2,
+        });
+        assert_eq!(
+            result(&unwritten, &root, Color::White, Some("win.pvr")),
+            "White mates in 8, found in 41 ms and 1.2k nodes.\n\
+             Partial proof written to win-partial.pvr (30 moves, 2 positions left open)."
         );
         let at_once = json!({
             "found": true, "mate": 1, "first_mate_ms": 0, "nodes": 1, "ms": 0, "line": ["d1d7"],
