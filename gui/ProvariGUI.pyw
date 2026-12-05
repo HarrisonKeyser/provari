@@ -1455,6 +1455,200 @@ class AtomicDBClient:
         return 200 <= status < 300
 
 
+class RequestPace:
+    """Paces this account's requests to how fast AtomicDB's workers clear them, so the queue holds a
+    few minutes of work rather than hours: a request sent now is searched soon, and the ones sent
+    are the most useful at the time rather than whatever was asked for first.
+
+    The measure is nodes, not positions: a mate in one is searched in a few hundred nodes, a hard
+    position in the whole 128M, so a queue of easy positions clears in moments and one of hard
+    positions takes long. It watches the account's queue (my-queue) and, for each request that
+    leaves it, reads the nodes its search took (the row's analysis); that gives the nodes the
+    workers search for this account per second, and what a request of each kind costs. Requests
+    are then let through while the queue's work, in nodes, is under TARGET seconds of that.
+
+    To begin with, before there is anything to measure: START requests at once, then one more
+    every STEP seconds. Every requester (each share, and Work with AtomicDB) asks `take` before
+    sending, in its own order of priority, so what waits is what matters least."""
+    POLL = 15.0             # seconds between looks at the queue
+    TARGET = 300.0          # seconds of the workers' work to keep queued
+    WINDOW = 900.0          # seconds of finished requests the workers' speed is measured over
+    WARMUP = 180.0          # seconds before measurements take over (sooner with enough of them)
+    START, STEP = 100, 3.0  # to begin with: this many at once, then one every STEP seconds
+    NOMINAL = 128_000_000   # a request's budget
+    FLOOR = 8               # always allow this many hard requests' worth to wait
+    SAMPLE = 20             # rows read per look to learn what finished requests cost
+    APPEARS = 30.0          # a request younger than this may not show in my-queue yet
+
+    def __init__(self, make_client):
+        self.make_client = make_client
+        self.enabled = True
+        self.lock = threading.Lock()
+        self.thread = None
+        self.started = None            # when requests began (this run of the pacer)
+        self.last_use = 0.0
+        self.queue = {}                # key -> task, as my-queue last showed it
+        self.seen = set()              # keys my-queue has shown
+        self.sent = {}                 # key -> (time sent, hint): requests made through take()
+        self.done = []                 # (time, nodes) of requests that left the queue
+        self.waits = []                # (time, seconds from request to done) of ours
+        self.cost = {}                 # hint bucket -> nodes a request of it took (moving average)
+        self.problem = ""
+
+    @staticmethod
+    def _bucket(hint):
+        return None if hint is None else max(0, min(int(hint), 12))
+
+    def _prior(self, b):
+        # Before any are measured. Mates in one or two finish in hundreds of nodes, a mate in six in
+        # thousands, a mate in eight in tens of millions; erring high keeps the queue short.
+        if b is None:
+            return self.NOMINAL
+        return 1_000_000 if b <= 2 else 10_000_000 if b <= 6 else 80_000_000 if b <= 8 else self.NOMINAL
+
+    def expected(self, hint, budget=None):
+        b = self._bucket(hint)
+        c = self.cost.get(b)
+        if c is None:
+            c = self._prior(b)
+            if b is None and budget:
+                c = budget
+        if budget:
+            c = min(c, budget)
+        return c
+
+    def _backlog(self, now):
+        """Nodes of work, and requests, waiting in the queue: what my-queue showed, and what has been
+        sent since that may not show yet."""
+        nodes, count = 0, 0
+        for k, task in self.queue.items():
+            nodes += self.expected((self.sent.get(k) or (0, None))[1], task.get("budget_nodes"))
+            count += 1
+        for k, (t, hint) in self.sent.items():
+            if k not in self.queue and k not in self.seen and now - t < self.APPEARS + self.POLL:
+                nodes += self.expected(hint)
+                count += 1
+        return nodes, count
+
+    def speed(self, now=None):
+        """Nodes per second the workers search for this account, or None while unmeasured."""
+        now = now or time.time()
+        if self.started is None:
+            return None
+        span = min(self.WINDOW, now - self.started)
+        recent = [n for t, n in self.done if now - t <= self.WINDOW]
+        if span < 60 or len(recent) < 5:
+            return None
+        return sum(recent) / span
+
+    def _allowed(self, now):
+        """(nodes, requests) that may wait in the queue now."""
+        elapsed = now - (self.started or now)
+        v = self.speed(now)
+        if v is None and elapsed < self.WARMUP:
+            n = self.START + int(elapsed / self.STEP)
+            return n * self.NOMINAL, n
+        return max(self.FLOOR * self.NOMINAL, (v or 0) * self.TARGET), None
+
+    def take(self, key, hint=None):
+        """May a request for this position (`hint`: its mate distance, if known) go now? Counts it
+        if so: call only when about to send it."""
+        now = time.time()
+        with self.lock:
+            self.last_use = now
+            if self.started is None:
+                self.started = now
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+            if self.enabled:
+                nodes, count = self._backlog(now)
+                most_nodes, most_count = self._allowed(now)
+                if most_count is not None and count >= most_count:
+                    return False
+                if nodes + self.expected(hint) > most_nodes and count >= self.FLOOR:
+                    return False
+            self.sent[key] = (now, hint)
+            return True
+
+    def describe(self):
+        now = time.time()
+        with self.lock:
+            v = self.speed(now)
+            nodes, count = self._backlog(now)
+            waits = sorted(w for t, w in self.waits if now - t <= self.WINDOW)
+        if v is None:
+            return (f"starting out: {self.START} requests, then one every {self.STEP:g} s, until "
+                    "the workers' speed is measured")
+        def span(sec):
+            return "under a minute" if sec < 60 else f"about {sec / 60:,.0f} min"
+        typical = f"; requests lately took {span(waits[len(waits) // 2])} to come back" if waits else ""
+        return (f"the workers search about {v / 1e6:,.1f}M nodes a second for you, so requests are "
+                f"paced to keep {span(self.TARGET)} of work queued (now {count:,} waiting, "
+                f"{span(nodes / v) if v else 'unknown'}){typical}")
+
+    def _run(self):
+        while time.time() - self.last_use < 600:  # stops when nothing has asked for 10 minutes
+            try:
+                self._look()
+            except Exception as e:  # the requesters carry on whatever happens here
+                self.problem = f"{type(e).__name__}: {e}"
+            time.sleep(self.POLL)
+        with self.lock:
+            self.started = None  # a later start begins afresh
+            self.thread = None
+
+    def _look(self):
+        client = self.make_client()
+        tasks = client.my_queue()
+        now = time.time()
+        with self.lock:
+            gone = [k for k in set(self.queue) | set(self.sent)
+                    if k not in tasks and (k in self.seen or now - self.sent[k][0] > self.APPEARS)
+                    ]
+        finished = []
+        for k in gone:
+            hint = (self.sent.get(k) or (None, None))[1]
+            finished.append((k, hint, (self.queue.get(k) or {}).get("fen") or k + " 0 1"))
+        sampled = {}
+        for k, hint, fen in finished[:self.SAMPLE]:
+            try:
+                row = client.query(fen)
+            except AtomicDBError:
+                continue
+            a = (row or {}).get("analysis") or {}
+            n = a.get("nodes")
+            if n is None:
+                n = a.get("budget_nodes") or self.NOMINAL
+            sampled[k] = int(n)
+        with self.lock:
+            mean = (sum(sampled.values()) / len(sampled)) if sampled else None
+            for k, hint, fen in finished:
+                n = sampled.get(k)
+                if n is not None:
+                    b = self._bucket(hint)
+                    old = self.cost.get(b)
+                    self.cost[b] = n if old is None else 0.8 * old + 0.2 * n
+                else:
+                    n = mean if mean is not None else self.expected(hint)
+                self.done.append((now, n))
+                if k in self.sent:
+                    self.waits.append((now, now - self.sent[k][0]))
+                    del self.sent[k]
+                self.seen.discard(k)
+            self.queue = tasks
+            self.seen.update(tasks)
+            for k, (t, _) in list(self.sent.items()):
+                if now - t > 6 * 3600:  # long forgotten: don't let it count for ever
+                    del self.sent[k]
+            cut = now - self.WINDOW
+            self.done = [x for x in self.done if x[0] >= cut]
+            self.waits = [x for x in self.waits if x[0] >= cut]
+
+
+REQUEST_PACE = None   # the app's RequestPace, shared by every share and Work with AtomicDB
+
+
 # Windows Credential Manager, so "remember me" never writes the password to a plain file.
 def cred_save(username, password):
     if not IS_WIN:
@@ -1794,6 +1988,7 @@ class AtomicDBPartner:
         self.opened = set()            # defender positions on the line whose replies were sent
         self.replies = {}              # replies waiting for their own lookup: key -> fen
         self.raised = set()            # requests AtomicDB raised above 128M (asked for before)
+        self.paced = False             # the last request waited for the workers (RequestPace)
         self.problem = ""
         threading.Thread(target=self._work, daemon=True).start()
 
@@ -1872,8 +2067,15 @@ class AtomicDBPartner:
                 batch = self.todo[-room:] if room > 0 else []   # the newest first
                 if batch:
                     del self.todo[-len(batch):]
-            for f in reversed(batch):
+            pace = REQUEST_PACE
+            for i, f in enumerate(reversed(batch)):
                 k = pos_key(f)
+                if pace is not None and not pace.take(k):
+                    with self.lock:  # the workers are busy enough: these wait, newest still first
+                        self.todo.extend(list(reversed(batch))[i:][::-1])
+                    self.paced = True
+                    break
+                self.paced = False
                 try:
                     self.client.request(f)
                     self.sent += 1
@@ -2171,20 +2373,32 @@ class ShareJob(threading.Thread):
         if self.dry_run:
             self.emit(preview=self._estimate())
             return
-        sent = 0
+        sent, paced = 0, False
+        pace = REQUEST_PACE
         for key, fen, value, kind in self.to_send[:max(0, room)]:
             if self.stop_event.is_set():
+                break
+            if pace is not None and not pace.take(key, value):
+                paced = True  # the workers are busy enough: the rest wait for the next round
                 break
             self.client.request(fen)
             self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
             self.state["sent"] += 1
             self.pending[key] = {"fen": fen}
             sent += 1
-        if sent:
-            more = len(self.to_send) - sent
-            self.log(f"Queued {sent} position{'s' if sent != 1 else ''}"
-                     + (f" ({more} more wait their turn: at most {self.max_waiting} of this share's requests "
-                        "wait in AtomicDB's queue at once - 'Most waiting at once' under Options)." if more else "."))
+        more = len(self.to_send) - sent
+        if sent or (paced and more and self.state["rounds"] % 10 == 1):
+            if paced:
+                why = f" ({more} more wait their turn: {pace.describe()})."
+            elif more:
+                why = (f" ({more} more wait their turn: at most {self.max_waiting} of this share's requests "
+                       "wait in AtomicDB's queue at once - 'Most waiting at once' under Options).")
+            else:
+                why = "."
+            if sent:
+                self.log(f"Queued {sent} position{'s' if sent != 1 else ''}{why}")
+            else:
+                self.log(f"Waiting for AtomicDB's workers to catch up before sending more{why}")
 
     def _query(self, node, pk=None):
         """AtomicDB's row for a position: asked again only when something below it changed, when a
@@ -2524,6 +2738,11 @@ class App:
         self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
         self.v_adb_partner = tk.BooleanVar(value=bool(s.get("adb_partner", False)))
+        self.v_adb_pace = tk.BooleanVar(value=bool(s.get("adb_pace", True)))
+        global REQUEST_PACE
+        REQUEST_PACE = RequestPace(self._adb_client)
+        REQUEST_PACE.enabled = self.v_adb_pace.get()
+        self.v_adb_pace.trace_add("write", lambda *_: setattr(REQUEST_PACE, "enabled", bool(self.v_adb_pace.get())))
         self.v_adb_partner_max = tk.StringVar(value=str(s.get("adb_partner_max", 1000)))
         self.partner = None
         # lookups before a search starts (more follow during it); 2000 was the old default
@@ -3301,6 +3520,14 @@ class App:
         sp.pack(side="left")
         Tooltip(lab, tip)
         Tooltip(sp, tip)
+        cb = ttk.Checkbutton(wk, text="Pace requests to the workers' speed", variable=self.v_adb_pace)
+        cb.pack(side="left", padx=(14, 0))
+        Tooltip(cb, "Send requests only as fast as AtomicDB's workers clear them for you, keeping about\n"
+                    f"{RequestPace.TARGET / 60:.0f} minutes of work in your queue, so what you send is searched soon\n"
+                    "rather than after hours. The speed is measured in nodes: easy positions take the\n"
+                    "workers moments, hard ones the whole 128M, and the pace allows for both.\n"
+                    "Shares and Work with AtomicDB each send their most useful positions first.\n"
+                    "Off: requests go as fast as 'Most waiting at once' allows.")
         box, self.share_log = self._text_box(tab_a, 3)
         box.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
 
@@ -4457,10 +4684,12 @@ class App:
             if time.time() - t0 > 60:
                 skipped = (f"; {len(pt.searched):,} positions provari sat on were already searched by "
                            "AtomicDB, so they weren't sent again" if pt.searched else "")
+                paced = (f" Requests are paced to the workers: {REQUEST_PACE.describe()}."
+                         if pt.paced and REQUEST_PACE is not None else "")
                 self.write_log(f"Working with AtomicDB: {pt.sent:,} positions sent to its workers "
                                f"({pt.waiting():,} waiting), {solved:,} solved by them; "
                                f"{self.live.lookups:,} looked up during the search and {self.live.added:,} "
-                               f"AtomicDB wins handed to provari{skipped}.", "good")
+                               f"AtomicDB wins handed to provari{skipped}.{paced}", "good")
                 self._partner_noted = (time.time(), pt.sent, solved)
             if pt.problem:
                 self.write_log(f"AtomicDB: {pt.problem}", "err")
@@ -5053,6 +5282,7 @@ class App:
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
+             "adb_pace": self.v_adb_pace.get(),
              "partial_mode": self._partial_mode(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
              "share_list": self.share_list[-50:], "share_resume": self.settings.get("share_resume") or [],
