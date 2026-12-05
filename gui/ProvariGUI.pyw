@@ -1469,7 +1469,11 @@ class RequestPace:
 
     To begin with, before there is anything to measure: START requests at once, then one more
     every STEP seconds. Every requester (each share, and Work with AtomicDB) asks `take` before
-    sending, in its own order of priority, so what waits is what matters least."""
+    sending, in its own order of priority, so what waits is what matters least.
+
+    Priorities: Work with AtomicDB's requests (priority 1) help the search running now, so they go
+    while their own work in the queue is under TARGET, whatever else is waiting. Shares' requests
+    (priority 0) go only while everything waiting is under TARGET: they give way to the search."""
     POLL = 15.0             # seconds between looks at the queue
     TARGET = 300.0          # seconds of the workers' work to keep queued
     WINDOW = 900.0          # seconds of finished requests the workers' speed is measured over
@@ -1489,11 +1493,16 @@ class RequestPace:
         self.last_use = 0.0
         self.queue = {}                # key -> task, as my-queue last showed it
         self.seen = set()              # keys my-queue has shown
-        self.sent = {}                 # key -> (time sent, hint): requests made through take()
+        self.sent = {}                 # key -> (time sent, hint, priority): requests made through take()
         self.done = []                 # (time, nodes) of requests that left the queue
         self.waits = []                # (time, seconds from request to done) of ours
         self.cost = {}                 # hint bucket -> nodes a request of it took (moving average)
         self.problem = ""
+        self.last_priority = 0.0       # when the search running now last asked
+
+    def searching(self):
+        """Whether a search working with AtomicDB is sending (its requests go first)."""
+        return time.time() - self.last_priority < 120
 
     @staticmethod
     def _bucket(hint):
@@ -1517,14 +1526,19 @@ class RequestPace:
             c = min(c, budget)
         return c
 
-    def _backlog(self, now):
+    def _backlog(self, now, priority=0):
         """Nodes of work, and requests, waiting in the queue: what my-queue showed, and what has been
-        sent since that may not show yet."""
+        sent since that may not show yet. With a priority, only requests of at least that one."""
         nodes, count = 0, 0
         for k, task in self.queue.items():
-            nodes += self.expected((self.sent.get(k) or (0, None))[1], task.get("budget_nodes"))
+            _, hint, prio = self.sent.get(k) or (0, None, 0)
+            if prio < priority:
+                continue
+            nodes += self.expected(hint, task.get("budget_nodes"))
             count += 1
-        for k, (t, hint) in self.sent.items():
+        for k, (t, hint, prio) in self.sent.items():
+            if prio < priority:
+                continue
             if k not in self.queue and k not in self.seen and now - t < self.APPEARS + self.POLL:
                 nodes += self.expected(hint)
                 count += 1
@@ -1550,32 +1564,35 @@ class RequestPace:
             return n * self.NOMINAL, n
         return max(self.FLOOR * self.NOMINAL, (v or 0) * self.TARGET), None
 
-    def take(self, key, hint=None):
+    def take(self, key, hint=None, priority=0):
         """May a request for this position (`hint`: its mate distance, if known) go now? Counts it
-        if so: call only when about to send it."""
+        if so: call only when about to send it. `priority` 1 for the search running now, 0 for
+        shares (see the class)."""
         now = time.time()
         with self.lock:
             self.last_use = now
+            if priority:
+                self.last_priority = now
             if self.started is None:
                 self.started = now
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
             if self.enabled:
-                nodes, count = self._backlog(now)
+                nodes, count = self._backlog(now, priority)
                 most_nodes, most_count = self._allowed(now)
                 if most_count is not None and count >= most_count:
                     return False
                 if nodes + self.expected(hint) > most_nodes and count >= self.FLOOR:
                     return False
-            self.sent[key] = (now, hint)
+            self.sent[key] = (now, hint, priority)
             return True
 
-    def describe(self):
+    def describe(self, priority=0):
         now = time.time()
         with self.lock:
             v = self.speed(now)
-            nodes, count = self._backlog(now)
+            nodes, count = self._backlog(now, priority)
             waits = sorted(w for t, w in self.waits if now - t <= self.WINDOW)
         if v is None:
             return (f"starting out: {self.START} requests, then one every {self.STEP:g} s, until "
@@ -1584,7 +1601,8 @@ class RequestPace:
             return "under a minute" if sec < 60 else f"about {sec / 60:,.0f} min"
         typical = f"; requests lately took {span(waits[len(waits) // 2])} to come back" if waits else ""
         return (f"the workers search about {v / 1e6:,.1f}M nodes a second for you, so requests are "
-                f"paced to keep {span(self.TARGET)} of work queued (now {count:,} waiting, "
+                f"paced to keep {span(self.TARGET)} of work queued (now {count:,} "
+                f"{'of the search' + chr(39) + 's own requests ' if priority else ''}waiting, "
                 f"{span(nodes / v) if v else 'unknown'}){typical}")
 
     def _run(self):
@@ -1608,7 +1626,7 @@ class RequestPace:
                     ]
         finished = []
         for k in gone:
-            hint = (self.sent.get(k) or (None, None))[1]
+            hint = (self.sent.get(k) or (None, None, 0))[1]
             finished.append((k, hint, (self.queue.get(k) or {}).get("fen") or k + " 0 1"))
         sampled = {}
         for k, hint, fen in finished[:self.SAMPLE]:
@@ -1638,7 +1656,7 @@ class RequestPace:
                 self.seen.discard(k)
             self.queue = tasks
             self.seen.update(tasks)
-            for k, (t, _) in list(self.sent.items()):
+            for k, (t, _, _) in list(self.sent.items()):
                 if now - t > 6 * 3600:  # long forgotten: don't let it count for ever
                     del self.sent[k]
             cut = now - self.WINDOW
@@ -2070,7 +2088,7 @@ class AtomicDBPartner:
             pace = REQUEST_PACE
             for i, f in enumerate(reversed(batch)):
                 k = pos_key(f)
-                if pace is not None and not pace.take(k):
+                if pace is not None and not pace.take(k, priority=1):  # the search comes first
                     with self.lock:  # the workers are busy enough: these wait, newest still first
                         self.todo.extend(list(reversed(batch))[i:][::-1])
                     self.paced = True
@@ -2389,7 +2407,10 @@ class ShareJob(threading.Thread):
         more = len(self.to_send) - sent
         if sent or (paced and more and self.state["rounds"] % 10 == 1):
             if paced:
-                why = f" ({more} more wait their turn: {pace.describe()})."
+                why = f" ({more} more wait their turn: {pace.describe()}"
+                if pace.searching():
+                    why += "; a search working with AtomicDB goes first"
+                why += ")."
             elif more:
                 why = (f" ({more} more wait their turn: at most {self.max_waiting} of this share's requests "
                        "wait in AtomicDB's queue at once - 'Most waiting at once' under Options).")
@@ -4684,7 +4705,7 @@ class App:
             if time.time() - t0 > 60:
                 skipped = (f"; {len(pt.searched):,} positions provari sat on were already searched by "
                            "AtomicDB, so they weren't sent again" if pt.searched else "")
-                paced = (f" Requests are paced to the workers: {REQUEST_PACE.describe()}."
+                paced = (f" Requests are paced to the workers: {REQUEST_PACE.describe(1)}."
                          if pt.paced and REQUEST_PACE is not None else "")
                 self.write_log(f"Working with AtomicDB: {pt.sent:,} positions sent to its workers "
                                f"({pt.waiting():,} waiting), {solved:,} solved by them; "
