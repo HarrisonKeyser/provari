@@ -2074,6 +2074,53 @@ def verdict_line(fen, winner, moves):
     return f"{fen}\t{winner}" + (f"\t{moves}" if moves is not None else "")
 
 
+def complete_count(client, fen, winner, found):
+    """The mate count of a win AtomicDB declares where the loser is to move, when its row's move
+    list leaves some replies out (adb_findings then has no count): the longest of the replies'
+    own counts, each from `found` or from a lookup of its own. Returns (count or None, lookups)."""
+    b = chess.variant.AtomicBoard(fen)
+    counts, asked = [], 0
+    for mv in b.legal_moves:
+        c = b.copy(stack=False)
+        c.push(mv)
+        if c.is_game_over():
+            return None, asked  # a reply that ends the game isn't a win for the winner: no count
+        cf, ck = c.fen(), pos_key(c.fen())
+        v = found.get(ck)
+        if v and v[1] == winner and v[2] is not None:
+            counts.append(v[2])
+            continue
+        try:
+            row = client.query(cf)
+        except AtomicDBError:
+            return None, asked
+        asked += 1
+        own = next((x for x in adb_findings(cf, row, None)[0] if x[0] == ck), None)
+        if not own or own[2] != winner or own[3] is None:
+            return None, asked
+        found.setdefault(ck, (cf, winner, own[3]))
+        counts.append(own[3])
+    return (max(counts) if counts else None), asked
+
+
+def complete_counts(client, found, workers=4, cancelled=lambda: False):
+    """complete_count for every win in `found` without a count where the loser is to move; the
+    counts found are written into `found`. Returns the lookups made."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [(k, vf, w) for k, (vf, w, n) in list(found.items())
+            if n is None and (vf.split()[1] == "w") != (w == "white")]
+    if not todo or cancelled():
+        return 0
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        results = list(pool.map(lambda t: (t, complete_count(client, t[1], t[2], dict(found))), todo))
+    asked = 0
+    for (k, vf, w), (n, a) in results:
+        asked += a
+        if n is not None:
+            found[k] = (vf, w, n)
+    return asked
+
+
 def atomicdb_survey(client, fen, attacker_white, lookups=0, cancelled=lambda: False, progress=None,
                     workers=4):
     """What AtomicDB knows near a position, for a search: its row for the position itself, the
@@ -2123,6 +2170,8 @@ def atomicdb_survey(client, fen, attacker_white, lookups=0, cancelled=lambda: Fa
                 break
         for fut in pending:
             fut.cancel()
+    if lookups > 0 and not cancelled():
+        done += complete_counts(client, found, workers, cancelled)
     attacker = "white" if attacker_white else "black"
     ceiling = None
     if root_row and ADB_WIN.get(root_row.get("status")) == attacker:
@@ -2226,6 +2275,14 @@ class LiveLookups:
                                 a.get("budget_nodes") or 0, a.get("nodes") or 0) >= ShareJob.NODES_PER_REQUEST),
                             "fresh": adb_unexplored(f, row)}
             verdicts, _ = adb_findings(f, row, self.root_key)
+            for i, (vk, vf, w, n) in enumerate(verdicts):
+                # a win whose row leaves replies out has no count yet: look those replies up
+                if n is None and vk not in self.found and (vf.split()[1] == "w") != (w == "white"):
+                    with self.lock:
+                        known = dict(self.found)
+                    n, asked = complete_count(self.client, vf, w, known)
+                    self.lookups += asked
+                    verdicts[i] = (vk, vf, w, n)
             new = []
             with self.lock:
                 for vk, vf, w, n in verdicts:
