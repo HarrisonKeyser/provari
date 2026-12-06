@@ -1530,6 +1530,20 @@ class AtomicDBAuthError(AtomicDBError):
     pass
 
 
+def adb_transient(e):
+    """Whether an AtomicDB error is one that passes (the server busy or down for a while, the network
+    gone): worth trying again later rather than giving up."""
+    if isinstance(e, AtomicDBAuthError):
+        return False
+    text = str(e)
+    if re.search(r"\b(429|5\d\d)\b", text):
+        return True  # busy, or the server (or a gateway in front of it) down for a while
+    if re.search(r"\b4\d\d\b", text):
+        return False
+    return any(w in text.lower() for w in ("could not reach", "did not answer", "timed out", "connection",
+                                            "bad gateway", "unavailable", "temporarily"))
+
+
 class AtomicDBClient:
     """The documented AtomicDB API (see its Site Guide): query, request, my-queue, queue-cancel.
     Calls are spaced out (at most `rate` a second; the server allows 20) and retried on network
@@ -2543,8 +2557,24 @@ class ShareJob(threading.Thread):
                 self.rows[pos_key(self.tree.root.fen)] = (self.client.query(self.tree.root.fen), self.state["rounds"] + 1)
                 if self.mode == "bottom":
                     self.offline = True
+            retry = 0
             while not self.stop_event.is_set():
-                self._round()
+                try:
+                    self._round()
+                except AtomicDBError as e:
+                    if self.dry_run or not adb_transient(e):
+                        raise
+                    # AtomicDB is down or overloaded for now: wait and carry on, for as long as it takes
+                    # (1, 2, 4, 8 minutes, then every 15)
+                    self.save()
+                    wait = 60 * min(15, 2 ** retry)
+                    retry += 1
+                    self.emit(phase="retrying", error=str(e), next_round=time.time() + wait)
+                    self.stop_event.wait(wait)
+                    continue
+                if retry:
+                    self.log(f"AtomicDB answers again: carrying on (after {retry} tr{'ies' if retry != 1 else 'y'}).")
+                    retry = 0
                 self.save()
                 self.emit(progress=self._progress())
                 if self.state["finished"]:
@@ -6644,6 +6674,11 @@ class App:
         elif phase == "error":
             self._share_phase(proof, "Stopped: " + m["error"])
             self._share_log("Stopped: " + m["error"], proof)
+        elif phase == "retrying":
+            at = time.strftime("%H:%M", time.localtime(m["next_round"]))
+            self._share_phase(proof, f"AtomicDB isn't answering ({m['error']}) - trying again at {at}.")
+            self._share_log(f"AtomicDB isn't answering ({m['error']}): the share waits and tries again at {at}, "
+                            "and keeps trying until it answers.", proof)
         if phase in ("done", "previewed", "stopped", "error"):
             self.root.after(200, lambda: (self._share_awake(), self._share_refresh_list(), self._share_buttons()))
         elif (phase or "progress" in m) and not getattr(self, "_share_list_due", False):
