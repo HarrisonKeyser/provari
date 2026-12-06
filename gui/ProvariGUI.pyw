@@ -4941,7 +4941,7 @@ class App:
         who = {"Side to move": "White" if board_turn == "w" else "Black"}.get(att, att)
         self.job = {"exe": exe, "fen": fen, "seconds": seconds, "threads": threads, "memory": memory,
                     "attacker": att, "who": who, "unlimited": unlimited, "tb": self.tb_args(),
-                    "shorten": self.v_shorten.get()}
+                    "shorten": self.v_shorten.get(), "max_moves": most}
         # With no time limit, "shorter wins" chains searches: each win is saved, then the next search
         # looks only for wins at least one move shorter, until none exists or you press Stop.
         self.chain = {"best": None, "proof": None, "line": "", "start": time.time()} \
@@ -5140,7 +5140,7 @@ class App:
         j = dict(self.campaign_base)
         who = c.state["attacker"]
         j.update(fen=p["fen"], seconds=float(c.minutes_for(k) * 60), unlimited=False, shorten=False,
-                 attacker=who, who=who, campaign=k)
+                 attacker=who, who=who, campaign=k, max_moves=c.state.get("most"))
         self.job = j
         feats = provari_features(j["exe"])
         j["partial"] = True
@@ -5299,6 +5299,10 @@ class App:
         except queue.Empty:
             pass
         proc = self.runner.proc
+        if lines and self.job and self.job.get("max_moves"):
+            # under Max moves, only verdicts with a mate count (see _launch_prove)
+            att = self.job["who"].lower()
+            lines = [x for x in lines if len(x.split("\t")) >= 3 or x.split("\t")[1].lower() != att]
         if lines and proc is not None and proc.stdin is not None:
             try:
                 proc.stdin.write("".join(f"outside {x}\n" for x in lines).encode())
@@ -5359,6 +5363,17 @@ class App:
                 CACHE_DIR, "atomicdb-verdicts-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt")
             verdicts = dict(j.get("found") or {}) if j.get("live") else {}
             verdicts.update(pieces)
+            if j.get("max_moves"):
+                # Under Max moves the whole line counts, AtomicDB's part of it too: a verdict without
+                # a mate count can't be held to the limit, so it isn't used
+                # (a win for the defender has no length to hold: those stay, refuting moves)
+                att = j["who"].lower()
+                dropped = sum(1 for v in verdicts.values() if v[2] is None and v[1].lower() == att)
+                verdicts = {k: v for k, v in verdicts.items() if v[2] is not None or v[1].lower() != att}
+                if dropped and not j.get("dropped_noted"):
+                    j["dropped_noted"] = True
+                    self.write_log(f"Max moves: {dropped:,} AtomicDB verdict{'s' if dropped != 1 else ''} without a mate "
+                                   "count left out (their lines couldn't be held to the limit).", "cmd")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("# positions declared won: FEN, winner, attacker moves if known\n")
                 for vf, w, n in list(verdicts.values()):
