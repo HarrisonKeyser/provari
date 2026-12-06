@@ -1311,13 +1311,14 @@ class PiecesCampaign:
     EXTEND = 2
     MAX_DEPTH = 10
 
-    def __init__(self, root_fen, attacker, minutes):
+    def __init__(self, root_fen, attacker, minutes, most=None):
         self.path = self.path_for(root_fen, attacker)
         k = pos_key(root_fen)
-        self.state = {"root": k, "root_fen": root_fen, "attacker": attacker, "minutes": minutes,
+        self.state = {"root": k, "root_fen": root_fen, "attacker": attacker, "minutes": minutes, "most": most,
                       "started": time.time(), "finished": False, "result": None, "searches": 0,
                       "pieces": {k: {"fen": root_fen, "parent": None, "via": "", "status": "todo", "mate": None,
-                                     "proof": None, "tries": 0, "children": [], "depth": 0, "bound": None}},
+                                     "proof": None, "tries": 0, "children": [], "depth": 0, "bound": None,
+                                     "played": 0}},
                       "stack": [k], "verdicts": {}}
 
     @staticmethod
@@ -1456,7 +1457,7 @@ class PiecesCampaign:
             if cp is None or cp["status"] in ("dropped", "todo"):
                 cp = {"fen": cfen, "parent": k, "via": (via + " " if via else "") + rsan, "status": "todo",
                       "mate": None, "proof": None, "tries": 0, "children": [], "depth": p["depth"] + 1,
-                      "bound": moves}
+                      "bound": moves, "played": p.get("played", 0) + (1 if move else 0)}
                 self.pieces[ck] = cp
                 made.append(ck)
             children.append(ck)
@@ -1466,6 +1467,14 @@ class PiecesCampaign:
             self.state["stack"].append(ck)
         self.save()
         return len(made)
+
+    def most_for(self, k):
+        """With a move limit (Max moves, counted from the starting position): what's left of it for a
+        piece, after the attacker moves that lead to it. None without a limit."""
+        most = self.state.get("most")
+        if not most:
+            return None
+        return most - self.pieces[k].get("played", 0)
 
     def minutes_for(self, k):
         return self.state["minutes"] * (2 ** self.pieces[k].get("extend", 0))
@@ -1708,9 +1717,10 @@ class RequestPace:
     WARMUP = 180.0          # seconds before measurements take over (sooner with enough of them)
     START, STEP = 100, 3.0  # to begin with: this many at once, then one every STEP seconds
     NOMINAL = 128_000_000   # a request's budget
-    FLOOR = 8               # always allow this many hard requests' worth to wait
+    FLOOR = 25              # always let this many requests wait, however slow the workers: never an empty queue
+    LOW_POLL = 5.0          # seconds between looks at the queue while it's below 2 x FLOOR
     SAMPLE = 20             # rows read per look to learn what finished requests cost
-    APPEARS = 30.0          # a request younger than this may not show in my-queue yet
+    APPEARS = 2.0           # seconds of leeway for a request made just before a look at my-queue
 
     def __init__(self, make_client):
         self.make_client = make_client
@@ -1718,6 +1728,7 @@ class RequestPace:
         self.lock = threading.Lock()
         self.thread = None
         self.started = None            # when requests began (this run of the pacer)
+        self.snap_t = 0.0              # when the last look at my-queue was asked for
         self.last_use = 0.0
         self.queue = {}                # key -> task, as my-queue last showed it
         self.seen = set()              # keys my-queue has shown
@@ -1767,7 +1778,9 @@ class RequestPace:
         for k, (t, hint, prio) in self.sent.items():
             if prio < priority:
                 continue
-            if k not in self.queue and k not in self.seen and now - t < self.APPEARS + self.POLL:
+            # sent since the last look (that one would have listed it): it may be waiting. One sent
+            # before it and not listed has been searched already (easy ones take seconds).
+            if k not in self.queue and k not in self.seen and t > self.snap_t - self.APPEARS:
                 nodes += self.expected(hint)
                 count += 1
         return nodes, count
@@ -1790,7 +1803,7 @@ class RequestPace:
         if v is None and elapsed < self.WARMUP:
             n = self.START + int(elapsed / self.STEP)
             return n * self.NOMINAL, n
-        return max(self.FLOOR * self.NOMINAL, (v or 0) * self.TARGET), None
+        return (v or 0) * self.TARGET, None
 
     def take(self, key, hint=None, priority=0):
         """May a request for this position (`hint`: its mate distance, if known) go now? Counts it
@@ -1809,10 +1822,11 @@ class RequestPace:
             if self.enabled:
                 nodes, count = self._backlog(now, priority)
                 most_nodes, most_count = self._allowed(now)
-                if most_count is not None and count >= most_count:
-                    return False
-                if nodes + self.expected(hint) > most_nodes and count >= self.FLOOR:
-                    return False
+                if count >= self.FLOOR:  # (below the floor, a request always goes)
+                    if most_count is not None and count >= most_count:
+                        return False
+                    if nodes + self.expected(hint) > most_nodes:
+                        return False
             self.sent[key] = (now, hint, priority)
             return True
 
@@ -1833,24 +1847,33 @@ class RequestPace:
                 f"{'of the search' + chr(39) + 's own requests ' if priority else ''}waiting, "
                 f"{span(nodes / v) if v else 'unknown'}){typical}")
 
+    def low(self):
+        """Fewer than FLOOR requests waiting: shares should top the queue up now."""
+        with self.lock:
+            return self._backlog(time.time())[1] < self.FLOOR
+
     def _run(self):
         while time.time() - self.last_use < 600:  # stops when nothing has asked for 10 minutes
             try:
                 self._look()
             except Exception as e:  # the requesters carry on whatever happens here
                 self.problem = f"{type(e).__name__}: {e}"
-            time.sleep(self.POLL)
+            with self.lock:
+                count = self._backlog(time.time())[1]
+            # a short queue is looked at more often, so it's topped up before it runs dry
+            time.sleep(self.LOW_POLL if count < 2 * self.FLOOR else self.POLL)
         with self.lock:
             self.started = None  # a later start begins afresh
             self.thread = None
 
     def _look(self):
         client = self.make_client()
+        asked = time.time()
         tasks = client.my_queue()
         now = time.time()
         with self.lock:
             gone = [k for k in set(self.queue) | set(self.sent)
-                    if k not in tasks and (k in self.seen or now - self.sent[k][0] > self.APPEARS)
+                    if k not in tasks and (k in self.seen or self.sent[k][0] < asked - self.APPEARS)
                     ]
         finished = []
         for k in gone:
@@ -1884,6 +1907,7 @@ class RequestPace:
                 self.seen.discard(k)
             self.queue = tasks
             self.seen.update(tasks)
+            self.snap_t = asked
             for k, (t, _, _) in list(self.sent.items()):
                 if now - t > 6 * 3600:  # long forgotten: don't let it count for ever
                     del self.sent[k]
@@ -2402,6 +2426,7 @@ class ShareJob(threading.Thread):
         self.min_age = 30.0                  # a request younger than this may not show in the queue yet
         self.samples = []
         self.stop_event, self.poke = threading.Event(), threading.Event()
+        self.room = 0                  # requests this share may still send before its next round
         os.makedirs(SHARES_DIR, exist_ok=True)
         self.state_path = os.path.join(SHARES_DIR, os.path.basename(proof_path) + ".json")
         self.state = self._load()
@@ -2478,8 +2503,7 @@ class ShareJob(threading.Thread):
                     self.emit(phase="previewed")
                     return
                 self.emit(phase="waiting", next_round=time.time() + self.poll)
-                self.poke.wait(self.poll)
-                self.poke.clear()
+                self._wait_round()
             self.emit(phase="stopped")
         except AtomicDBAuthError as e:
             self.save()
@@ -2663,20 +2687,10 @@ class ShareJob(threading.Thread):
         if self.dry_run:
             self.emit(preview=self._estimate())
             return
-        sent, paced = 0, False
+        self.room = room
         pace = REQUEST_PACE
-        for key, fen, value, kind in self.to_send[:max(0, room)]:
-            if self.stop_event.is_set():
-                break
-            if pace is not None and not pace.take(key, value):
-                paced = True  # the workers are busy enough: the rest wait for the next round
-                break
-            self.client.request(fen)
-            self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
-            self.state["sent"] += 1
-            self.pending[key] = {"fen": fen}
-            sent += 1
-        more = len(self.to_send) - sent
+        sent, paced = self._send()
+        more = len(self.to_send)
         if sent or (paced and more and self.state["rounds"] % 10 == 1):
             if paced:
                 why = f" ({more} more wait their turn: {pace.describe()}"
@@ -2692,6 +2706,53 @@ class ShareJob(threading.Thread):
                 self.log(f"Queued {sent} position{'s' if sent != 1 else ''}{why}")
             else:
                 self.log(f"Waiting for AtomicDB's workers to catch up before sending more{why}")
+
+    def _send(self):
+        """Send what's ready (self.to_send, best first), while this share has room and the pace allows.
+        Returns (sent, whether the pace held some back). What's sent leaves self.to_send."""
+        sent, paced = 0, False
+        pace = REQUEST_PACE
+        while self.to_send and self.room > 0 and not self.stop_event.is_set():
+            key, fen, value, kind = self.to_send[0]
+            if key in self.state["requested"] or key in self.pending or key in self.solved:
+                self.to_send.pop(0)
+                continue
+            if pace is not None and not pace.take(key, value):
+                paced = True  # the workers are busy enough: the rest wait
+                break
+            self.to_send.pop(0)
+            self.client.request(fen)
+            self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
+            self.state["sent"] += 1
+            self.pending[key] = {"fen": fen}
+            self.room -= 1
+            sent += 1
+        return sent, paced
+
+    TOP_UP = 2.0     # seconds between checks, between rounds, for room to send more
+    LOW_ROUND = 5.0  # with the queue low and nothing ready, the next round comes this soon
+
+    def _wait_round(self):
+        """Wait for the next round, sending what's ready whenever the pace has room meanwhile; and if
+        the queue runs low with nothing ready, start the next round sooner (LOW_ROUND), to find more:
+        requests that have finished open up the positions below them."""
+        until = time.time() + self.poll
+        last_round = time.time()
+        while not self.stop_event.is_set() and time.time() < until:
+            if self.poke.wait(self.TOP_UP):
+                self.poke.clear()
+                return
+            pace = REQUEST_PACE
+            if self.to_send and self.room > 0:
+                try:
+                    sent, _ = self._send()
+                except AtomicDBError:
+                    sent = 0
+                if sent:
+                    self.save()
+                    self.log(f"Topped up: queued {sent} more position{'s' if sent != 1 else ''}.")
+            elif pace is not None and not self.to_send and pace.low() and time.time() - last_round >= self.LOW_ROUND:
+                return  # running low: look for more now
 
     def _query(self, node, pk=None):
         """AtomicDB's row for a position: asked again only when something below it changed, when a
@@ -4889,7 +4950,7 @@ class App:
         self.nb.select(0)
         self.write_log("")
         if self.v_pieces.get():
-            return self._campaign_start(fen)
+            return self._campaign_start(fen, most)
         self.write_log(f"Proving  {fen}", "head")
         feats = provari_features(exe)
         self.job["partial"] = self._partial_mode() != "never" and "--partial" in feats
@@ -4980,7 +5041,9 @@ class App:
         who = self.job["who"]
         if self.job.get("campaign") and self.campaign is not None:
             row = res["row"] or {}
-            if row.get("status") == ("WHITE_WIN" if who == "White" else "BLACK_WIN"):
+            budget = self.campaign.most_for(self.job["campaign"])
+            within = budget is None or (res["ceiling"] is not None and res["ceiling"] <= budget)
+            if within and row.get("status") == ("WHITE_WIN" if who == "White" else "BLACK_WIN"):
                 k = self.job["campaign"]
                 mate = f" (mate in {res['ceiling']})" if res["ceiling"] else ""
                 self.write_log(f"AtomicDB has already solved this piece{mate}.", "good")
@@ -5013,7 +5076,7 @@ class App:
 
     # ---- solve in pieces (PiecesCampaign) ----
 
-    def _campaign_start(self, fen):
+    def _campaign_start(self, fen, most=None):
         exe = self.exe()
         feats = provari_features(exe)
         if "--outside" not in feats or "--partial" not in feats:
@@ -5028,6 +5091,11 @@ class App:
             return
         who = self.job["who"]
         c = PiecesCampaign.load(fen, who)
+        if c is not None and c.state.get("most") != most:
+            # a different move limit: what was settled under the old one may not hold under this one
+            self.write_log(f"Max moves changed ({c.state.get('most') or 'none'} -> {most or 'none'}): solving in "
+                           "pieces starts again for this position.", "warn")
+            c = None
         if c is not None:
             c.state["minutes"] = minutes
             n = c.counts()
@@ -5035,9 +5103,10 @@ class App:
                            f"won, {n.get('todo', 0)} waiting, {n.get('split', 0)} split; "
                            f"{len(c.state['verdicts']):,} positions settled so far.", "head")
         else:
-            c = PiecesCampaign(fen, who, minutes)
+            c = PiecesCampaign(fen, who, minutes, most)
             c.save()
-            self.write_log(f"Solving in pieces: {fen}  ({who} to win; up to {minutes} min a piece)", "head")
+            self.write_log(f"Solving in pieces: {fen}  ({who} to win"
+                           + (f" within {most} moves" if most else "") + f"; up to {minutes:g} min a piece)", "head")
         self.campaign = c
         self.campaign_base = {k: self.job[k] for k in ("exe", "threads", "memory", "tb")}
         self.chain = None
@@ -5062,6 +5131,12 @@ class App:
                                            f" (depth {p['depth']}" + (f", at least {p['bound']} moves" if p.get('bound') else "")
                                            + ")") + f"   [won {n.get('won', 0)}, waiting {n.get('todo', 0) + (0 if closing else -1)}]",
                        "head")
+        most = c.most_for(k)
+        if most is not None and most < 1:
+            # no moves left for it under Max moves: it can't be won within the limit
+            self.write_log("No moves left for this piece under Max moves: the move above it is dropped.", "warn")
+            c.held(k)
+            return self._campaign_next()
         j = dict(self.campaign_base)
         who = c.state["attacker"]
         j.update(fen=p["fen"], seconds=float(c.minutes_for(k) * 60), unlimited=False, shorten=False,
@@ -5077,9 +5152,9 @@ class App:
             f"Each piece gets up to {c.state['minutes']} min. Pieces won: {n.get('won', 0)}, "
             f"waiting: {max(0, n.get('todo', 0) - (0 if closing else 1))}. Stop pauses; Solve carries on.")
         if self.v_adb_ceiling.get() or self.v_adb_solve.get() or j["partner"]:
-            self._atomicdb_first(None, feats)
+            self._atomicdb_first(most, feats)
         else:
-            self._start_prove(None)
+            self._start_prove(most)
 
     def _campaign_result(self, stopped, proof, mate, nowin, partial, rc, both, full=False):
         c = self.campaign
@@ -5180,7 +5255,11 @@ class App:
                 self.set_proof(root["proof"])
             self.write_log(f"Solved in pieces after {st['searches']} searches ({took}).", "good")
         elif st["result"] == "held":
-            self.set_banner(f"\u2716  provari proved {st['attacker']} has no win here.", "lose")
+            if st.get("most"):
+                self.set_banner(f"\u2716  provari proved {st['attacker']} has no win within {st['most']} moves here.",
+                                "lose")
+            else:
+                self.set_banner(f"\u2716  provari proved {st['attacker']} has no win here.", "lose")
         elif st["result"] == "not found":
             self.set_banner("Solve in pieces found no win in the lines it tried.", "warn",
                             "Some lines went too deep and were given up, so this isn't a proof that there is "
