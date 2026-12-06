@@ -5419,6 +5419,34 @@ class App:
                            "cmd")
             self._live_noted = (time.time(), self.live.added)
 
+    SPARE_MB = 1024   # memory left free for Windows and other programs when the app starts provari
+
+    def _export_need(self, proof):
+        """About the memory provari needs to read a proof out to PGN (for sharing), in MB: it grows
+        with the proof (some 1.5 GB for a 180 KB mate in 53)."""
+        try:
+            size = os.path.getsize(proof)
+        except OSError:
+            return 512
+        return max(300, int(size * 9000 / 2 ** 20))
+
+    def _search_memory(self, wanted):
+        """The memory a search gets: what's set, unless less is free. Room is kept for Windows and other
+        programs (SPARE_MB) and for a proof waiting to be read for sharing, which runs beside it."""
+        _, avail = self.sys.memory()
+        if not avail:
+            return wanted
+        reserve = self.SPARE_MB
+        waiting = list(self._sharepgn_wait)  # (one being read already shows in what's free)
+        if waiting:
+            reserve += max(self._export_need(p) for p in waiting)
+        mem = max(256, min(wanted, int(avail - reserve)))
+        if mem < wanted:
+            self.write_log(f"Memory: {avail / 1024:.1f} GB free, so this search gets {mem:,} MB rather than "
+                           f"{wanted:,} (keeping {reserve / 1024:.1f} GB for other programs"
+                           + (" and a proof waiting to be shared" if waiting else "") + ").", "cmd")
+        return mem
+
     def _launch_prove(self, most):
         j = self.job
         os.makedirs(PROOFS_DIR, exist_ok=True)
@@ -5429,10 +5457,11 @@ class App:
         args = [j["exe"], "prove", j["fen"], "--seconds", f"{j['seconds']:.10g}", "--threads", str(j["threads"]),
                 "--proofs", self.pending_proof, "--progress", "1"]
         if j["memory"]:
-            args += ["--memory", str(j["memory"])]
+            mem = self._search_memory(int(j["memory"]))
+            args += ["--memory", str(mem)]
             total, _ = self.sys.memory()
-            if total and j["memory"] > total * 0.5:  # provari caps all searches at half the RAM by default
-                args += ["--max-memory", str(j["memory"])]
+            if total and mem > total * 0.5:  # provari caps all searches at half the RAM by default
+                args += ["--max-memory", str(mem)]
         if j["attacker"] in ("White", "Black"):
             args += ["--attacker", j["attacker"].lower()]
         if most:
@@ -6518,6 +6547,15 @@ class App:
         exe = self.exe()
         if not exe:
             self._sharepgn_wait.clear()
+            return
+        need = self._export_need(self._sharepgn_wait[0])
+        _, avail = self.sys.memory()
+        if avail and avail - need < self.SPARE_MB:
+            # not enough memory free beside the search (and everything else): wait for some
+            first = self._sharepgn_wait[0]
+            self._share_phase(first, f"Waiting for memory to read the proof (needs about {need / 1024:.1f} GB; "
+                                     f"{avail / 1024:.1f} GB free)...")
+            self.root.after(30000, self._share_next_pgn)
             return
         proof = self._sharepgn_wait.pop(0)
         pgn = self.shares[proof]["args"][4]
