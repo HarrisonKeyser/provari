@@ -3619,7 +3619,7 @@ class App:
                                  style="Switch.TCheckbutton")
         pieces.grid(row=2, column=0, sticky="w", pady=(8, 0))
         pm = ttk.Frame(opts)
-        pm.grid(row=2, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        pm.grid(row=2, column=1, columnspan=3, sticky="w", pady=(8, 0), padx=(18, 0))
         ttk.Label(pm, text="Search each piece for up to").pack(side="left")
         pms = ttk.Spinbox(pm, textvariable=self.v_piece_minutes, from_=1, to=600, width=5)
         pms.pack(side="left", padx=(6, 4))
@@ -3839,20 +3839,26 @@ class App:
                               "Work with AtomicDB...), each win shared with AtomicDB. Leave it running overnight.",
                   style="Hint.TLabel", wraplength=700, justify="left").grid(row=0, column=0, columnspan=2,
                                                                            sticky="w", pady=(0, 6))
-        self.qtree = ttk.Treeview(tab_q, columns=("n", "status", "fen"), show="headings", height=4)
-        for col, w, label in (("n", 36, "#"), ("status", 260, "Status"), ("fen", 420, "Position")):
+        self.qtree = ttk.Treeview(tab_q, columns=("n", "status", "finished", "fen"), show="headings", height=4)
+        for col, w, label in (("n", 36, "#"), ("status", 260, "Status"), ("finished", 90, "Finished"),
+                              ("fen", 380, "Position")):
             self.qtree.heading(col, text=label, anchor="w")
             self.qtree.column(col, width=w, stretch=(col == "fen"))
         self.qtree.grid(row=1, column=0, sticky="nsew")
         qs = ttk.Scrollbar(tab_q, orient="vertical", command=self.qtree.yview)
         qs.grid(row=1, column=1, sticky="ns")
         self.qtree.configure(yscrollcommand=qs.set)
+        self.qtree.bind("<Double-1>", self.queue_open)
         qb = ttk.Frame(tab_q)
         qb.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Button(qb, text="Add this position", command=self.queue_add_current).pack(side="left")
         ttk.Button(qb, text="Add FENs...", command=self.queue_add_many).pack(side="left", padx=(6, 0))
         ttk.Button(qb, text="Remove", command=self.queue_remove).pack(side="left", padx=(6, 0))
         ttk.Button(qb, text="Clear finished", command=self.queue_clear_done).pack(side="left", padx=(6, 0))
+        sb = ttk.Button(qb, text="Show on board", command=self.queue_open)
+        sb.pack(side="left", padx=(6, 0))
+        Tooltip(sb, "Load the selected position on the board, with its proof if it has one.\n"
+                    "(Double-clicking a row does the same.)")
         self.btn_queue = ttk.Button(qb, text="Start queue", style="Accent.TButton", command=self.queue_toggle)
         self.btn_queue.pack(side="right")
         self.queue = load_json(QUEUE_FILE, [])
@@ -5351,7 +5357,8 @@ class App:
         self._add_history(f"Solve in pieces: {st['result']}", root.get("proof"))
         self.set_status("Ready")
         self._queue_done(f"Solve in pieces: {st['result']}"
-                         + (f" (within {root['mate']} moves)" if st["result"] == "won" and root.get("mate") else ""))
+                         + (f" (within {root['mate']} moves)" if st["result"] == "won" and root.get("mate") else ""),
+                         proof=root.get("proof"))
 
     def _partner_share(self, proof):
         """Work with AtomicDB, the end: share the win so that AtomicDB re-solves the position itself."""
@@ -5692,7 +5699,8 @@ class App:
         self.qtree.delete(*self.qtree.get_children())
         for i, q in enumerate(self.queue):
             st = {"waiting": "waiting", "running": "▶ solving..."}.get(q.get("status"), q.get("result") or q.get("status"))
-            self.qtree.insert("", "end", iid=str(i), values=(i + 1, st, q["fen"]))
+            fin = time.strftime("%a %H:%M", time.localtime(q["finished"])) if q.get("finished") else ""
+            self.qtree.insert("", "end", iid=str(i), values=(i + 1, st, fin, q["fen"]))
         save_json(QUEUE_FILE, self.queue)
         self.btn_queue.configure(text="Stop queue" if self.queue_running else "Start queue")
 
@@ -5727,6 +5735,41 @@ class App:
             win.destroy()
             self.set_status(f"Added {n} position{'s' if n != 1 else ''} to the queue.")
         ttk.Button(win, text="Add", style="Accent.TButton", command=ok).pack(anchor="e", padx=10, pady=10)
+
+    def queue_open(self, _e=None):
+        """Show the selected queue position on the board (and its proof, if it was won)."""
+        sel = self.qtree.selection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a position in the queue first.")
+            return
+        q = self.queue[int(sel[0])]
+        if self.mode == "edit":
+            self._leave_edit()
+        if self.mode == "proof":
+            self.close_proof()
+        node = self._find_node(q["fen"])
+        if node is not None:
+            self.game.current = node
+            self.refresh_position()
+        elif self._confirm_replace():
+            try:
+                self.new_game(q["fen"])
+            except ValueError:
+                return
+        else:
+            return
+        proof = q.get("proof")
+        if not proof:
+            # (positions queued before the queue kept proofs: Solve in pieces saved the winning one)
+            for who in ("White", "Black"):
+                st = load_json(PiecesCampaign.path_for(q["fen"], who), None)
+                if st and st.get("result") == "won":
+                    proof = (st["pieces"].get(st["root"]) or {}).get("proof")
+                    break
+        have = bool(proof and os.path.isfile(proof))
+        self.set_banner(f"From the queue: {q.get('result') or q.get('status')}", "win" if have else "info")
+        if have:
+            self.set_proof(proof)  # (after the banner: a won one offers Explore on board)
 
     def queue_remove(self):
         for iid in sorted((int(x) for x in self.qtree.selection()), reverse=True):
@@ -5783,7 +5826,7 @@ class App:
             self.queue_running = False
             self._refresh_queue()
 
-    def _queue_done(self, result, stopped=False):
+    def _queue_done(self, result, stopped=False, proof=None):
         """The search (or campaign) for the queue's current position has ended."""
         item = next((q for q in self.queue if q.get("status") == "running"), None)
         if item is None:
@@ -5792,7 +5835,7 @@ class App:
             item["status"] = "waiting"  # stopped by hand: it stays in the queue, and the queue stops
             self.queue_running = False
         else:
-            item.update(status="done", result=result, finished=time.time())
+            item.update(status="done", result=result, finished=time.time(), proof=proof)
         self._refresh_queue()
         if self.queue_running:
             self.root.after(3000, self._queue_next)
@@ -6009,7 +6052,7 @@ class App:
         self._add_history(result, proof or partial)  # stopped runs are kept in the history too
         self.set_status("Ready")
         if not (self.job and self.job.get("campaign")):
-            self._queue_done(result, stopped)
+            self._queue_done(result, stopped, proof)
         if self.campaign is not None and self.job and self.job.get("campaign"):
             mate = int(m_len.group(1)) if (m_win and m_len) else None
             self.root.after(300, lambda: self._campaign_result(
@@ -6057,7 +6100,7 @@ class App:
             self.write_log(f"Best proof: {c['proof']}   (Proof tab: verify / explore / PGN)", "good")
         self._add_history(f"{c['head']}  -  {result}", c.get("proof"))
         self.set_status("Ready")
-        self._queue_done(f"{c['head']}  -  {result}")
+        self._queue_done(f"{c['head']}  -  {result}", proof=c.get("proof"))
         return True
 
     def _finish_check(self, rc, both, stopped):
