@@ -1303,12 +1303,13 @@ class PiecesCampaign:
     Pieces are worked depth first, the easiest of a split first. The state is saved after every
     step (campaigns/), so a stopped campaign carries on where it was."""
     TRIES = 3   # searches of one piece that end with nothing to split before giving up
-    # A search that runs out of time (not memory) may only have been short of time: below the
-    # starting position, a piece gets up to EXTEND more searches, each twice as long, before it is
-    # split. (A half-finished search's move can be a poor one, and splitting on it digs into a
-    # line that isn't the win.) Splitting below MAX_DEPTH is taken as a sign of that: the line is
-    # given up, and the position above it searched for another move.
-    EXTEND = 2
+    # Below the starting position a piece gets one search of up to BELOW times the minutes set
+    # (ended sooner if its memory fills), not a split at the first time-out: a half-finished
+    # search's move can be a poor one, and splitting on it digs into a line that isn't the win.
+    # One long search rather than searching again for longer, so nothing is thrown away. Splitting
+    # below MAX_DEPTH is taken as a sign of a poor move anyway: the line is given up, and the
+    # position above it searched for another move.
+    BELOW = 4
     MAX_DEPTH = 10
 
     def __init__(self, root_fen, attacker, minutes, most=None):
@@ -1477,16 +1478,9 @@ class PiecesCampaign:
         return most - self.pieces[k].get("played", 0)
 
     def minutes_for(self, k):
-        return self.state["minutes"] * (2 ** self.pieces[k].get("extend", 0))
-
-    def extend(self, k):
-        """A search that ran out of time: search this piece again for longer, if it may. True if so."""
-        p = self.pieces[k]
-        if p["depth"] == 0 or p.get("extend", 0) >= self.EXTEND:
-            return False
-        p["extend"] = p.get("extend", 0) + 1
-        self.save()
-        return True
+        """The longest a piece's search may run: the minutes set for the starting position, BELOW
+        times that below it."""
+        return self.state["minutes"] * (1 if self.pieces[k]["depth"] == 0 else self.BELOW)
 
     def too_deep(self, k):
         return self.pieces[k]["depth"] >= self.MAX_DEPTH
@@ -3607,6 +3601,8 @@ class App:
                "handed to the searches above it, so once all of a position's pieces are won, its own search\n"
                "only needs the top of the tree. If provari proves a piece can't be won, the move above it\n"
                "is dropped and another is searched.\n\n"
+               "The starting position is split after the minutes set (or when its memory fills); pieces\n"
+               "below it search for up to 4x as long, in one go, unless their memory fills first.\n\n"
                "Best together with Work with AtomicDB. Stop pauses it; Solve on the same position carries on.\n"
                "Needs the provari that comes with this app.")
         Tooltip(pieces, tip)
@@ -5206,7 +5202,7 @@ class App:
             j["partner"] = False
         self.campaign_banner = (
             f"Solving in pieces - {what}" + (" (closing it)" if closing else ""), "run",
-            f"Each piece gets up to {c.state['minutes']} min. Pieces won: {n.get('won', 0)}, "
+            f"This piece gets up to {c.minutes_for(k):g} min (less if its memory fills first). Pieces won: {n.get('won', 0)}, "
             f"waiting: {max(0, n.get('todo', 0) - (0 if closing else 1))}. Stop pauses; Solve carries on.")
         if self.v_adb_ceiling.get() or self.v_adb_solve.get() or j["partner"]:
             self._atomicdb_first(most, feats)
@@ -5237,10 +5233,6 @@ class App:
                 return self._campaign_next()
             self.write_log("provari proved this piece can't be won: the move above it is dropped, and "
                            "the position above is searched for another.", "warn")
-            return self._campaign_next()
-        if partial and not full and c.extend(k):
-            self.write_log(f"Out of time, not memory: searching this piece again for "
-                           f"{c.minutes_for(k):g} minutes before splitting it.", "cmd")
             return self._campaign_next()
         if partial and c.too_deep(k):
             c.abandon(k)
