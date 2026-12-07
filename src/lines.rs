@@ -3,6 +3,8 @@
 //! longest line, and the proof's tree as PGN; and for the page, how many
 //! attacker moves the proof takes from any position it covers.
 
+use std::io::Write;
+
 use serde_json::{Value, json};
 use shakmaty::san::{San, SanPlus};
 use shakmaty::{
@@ -27,9 +29,9 @@ pub fn show(
     leaves: Leaves,
     tablebase: Option<&Tablebase>,
     played: &str,
-    pgn: bool,
+    pgn: Option<&mut dyn Write>,
     until: Option<u32>,
-) -> Result<(Value, Option<String>), String> {
+) -> Result<Value, String> {
     let mut proof = Proof::with_leaves(attacker, moves, leaves);
     let mut quiet = |_| {};
     let mut lines = Lines {
@@ -88,7 +90,7 @@ pub fn show(
         let Some(m) = lines.proof_move(&pos)? else {
             result["moves"] = json!(lines.proof.value(&pos, tablebase).unwrap_or(0));
             result["line"] = json!(format!("({})", lines.proof.end_words(&pos, tablebase)));
-            return Ok((result, None));
+            return Ok(result);
         };
         result["move"] = json!(SanPlus::from_move(pos.clone(), m).to_string());
         after.play_unchecked(m);
@@ -127,13 +129,11 @@ pub fn show(
         line.push(format!("({})", lines.proof.end_words(&here, tablebase)));
     }
     result["line"] = json!(line.join(" "));
-    let mut text = None;
-    if pgn {
-        let (tree, moves) = lines.tree(pos, &fen)?;
-        text = Some(tree);
+    if let Some(out) = pgn {
+        let moves = lines.tree(pos, &fen, out)?;
         result["pgn_moves"] = json!(moves);
     }
-    Ok((result, text))
+    Ok(result)
 }
 
 /// A proof read for its lines: its attacker's moves, and the measures of
@@ -360,7 +360,9 @@ impl Proof {
             report,
             written: 0,
         };
-        Ok(lines.tree(root.clone(), &fen)?.0)
+        let mut text = Vec::new();
+        lines.tree(root.clone(), &fen, &mut text)?;
+        String::from_utf8(text).map_err(|e| e.to_string())
     }
 
     /// How many attacker moves the proof takes to win from `pos`, whoever
@@ -420,9 +422,10 @@ impl Lines<'_> {
         self.proof.wins_at_once(pos, self.tablebase)
     }
 
-    /// The proof's tree from `pos`, whose FEN is `fen`, as a PGN game, and
-    /// the moves it writes.
-    fn tree(&mut self, pos: Atomic, fen: &str) -> Result<(String, usize), String> {
+    /// Writes the proof's tree from `pos`, whose FEN is `fen`, to `out` as a
+    /// PGN game as it walks it (a tree can run to gigabytes: it is never held
+    /// whole), and returns the moves it wrote.
+    fn tree(&mut self, pos: Atomic, fen: &str, out: &mut dyn Write) -> Result<usize, String> {
         let attacker = self.proof.attacker;
         let (us, them) = if attacker.is_white() {
             ("White", "Black")
@@ -432,32 +435,36 @@ impl Lines<'_> {
         let cut = self.until.map_or(String::new(), |until| {
             format!(" Lines end where the proof wins within {until} moves.")
         });
-        let mut tokens = vec![format!(
+        let outcome = if attacker.is_white() { "1-0" } else { "0-1" };
+        let fail = |e: std::io::Error| e.to_string();
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
+        write!(
+            out,
+            "[Event \"Proof\"]\n[Site \"?\"]\n[Date \"????.??.??\"]\n[Round \"?\"]\n\
+             [White \"?\"]\n[Black \"?\"]\n[Result \"{outcome}\"]\n[Variant \"Atomic\"]\n\
+             [SetUp \"1\"]\n[FEN \"{fen}\"]\n\n"
+        )
+        .map_err(fail)?;
+        let mut tokens = Movetext::new(&mut out);
+        tokens.push(&format!(
             "{{The proof's tree. The main line is {them}'s longest defence and the \
              variations are its other defences, except those after which {us} wins \
              at once. At each branch, mate in N counts {us}'s moves in the proof \
              from there, a tablebase win counted as reached.{cut}}}"
-        )];
+        ));
         self.pgn(pos, &mut tokens, true)?;
-        let outcome = if attacker.is_white() { "1-0" } else { "0-1" };
-        let moves = tokens
-            .iter()
-            .filter(|token| !token.starts_with(['{', '(', ')']))
-            .count();
-        tokens.push(outcome.to_owned());
-        let text = format!(
-            "[Event \"Proof\"]\n[Site \"?\"]\n[Date \"????.??.??\"]\n[Round \"?\"]\n\
-             [White \"?\"]\n[Black \"?\"]\n[Result \"{outcome}\"]\n[Variant \"Atomic\"]\n\
-             [SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{}\n\n",
-            movetext(&tokens)
-        );
-        Ok((text, moves))
+        let moves = tokens.moves;
+        tokens.push(outcome);
+        tokens.done().map_err(fail)?;
+        out.write_all(b"\n\n").map_err(fail)?;
+        out.flush().map_err(fail)?;
+        Ok(moves)
     }
 
     /// Writes a move or a comment of the tree, and reports every few
     /// thousand.
-    fn write(&mut self, tokens: &mut Vec<String>, token: String) {
-        tokens.push(token);
+    fn write(&mut self, tokens: &mut Movetext, token: String) {
+        tokens.push(&token);
         self.written += 1;
         if self.written.is_multiple_of(4096) {
             (self.report)(self.written);
@@ -472,7 +479,7 @@ impl Lines<'_> {
     fn pgn(
         &mut self,
         mut pos: Atomic,
-        tokens: &mut Vec<String>,
+        tokens: &mut Movetext,
         mut numbered: bool,
     ) -> Result<(), String> {
         while self.open(&pos) {
@@ -513,19 +520,19 @@ impl Lines<'_> {
             }
             for &(length, reply) in &others {
                 let mut next = before.clone();
-                tokens.push("(".to_owned());
+                tokens.push("(");
                 self.write(tokens, play(&mut next, reply, true));
                 let comment = self.proof.lasts_comment(&next, length, self.tablebase);
                 if comment.is_empty() {
                     self.write(tokens, "{open}".to_owned());
-                    tokens.push(")".to_owned());
+                    tokens.push(")");
                     continue;
                 }
                 self.write(tokens, comment);
                 if !short(length) {
                     self.pgn(next, tokens, false)?;
                 }
-                tokens.push(")".to_owned());
+                tokens.push(")");
             }
             if ends {
                 break;
@@ -549,27 +556,60 @@ pub fn play(pos: &mut Atomic, m: Move, numbered: bool) -> String {
     }
 }
 
-/// PGN movetext from its tokens, in lines of at most 79 characters where
-/// tokens allow, with variations in parentheses that hug their moves.
-fn movetext(tokens: &[String]) -> String {
-    let mut text = String::new();
-    let mut width = 0;
-    let mut glued = true;
-    for token in tokens {
-        if !glued && token != ")" {
-            if width + 1 + token.len() > 79 {
-                text.push('\n');
-                width = 0;
+/// PGN movetext written as its tokens come, in lines of at most 79
+/// characters where tokens allow, with variations in parentheses that hug
+/// their moves; and the moves among the tokens counted.
+struct Movetext<'w> {
+    out: &'w mut dyn Write,
+    width: usize,
+    glued: bool,
+    moves: usize,
+    /// The first write that failed: the rest are skipped, and `done` says so.
+    error: Option<std::io::Error>,
+}
+
+impl<'w> Movetext<'w> {
+    fn new(out: &'w mut dyn Write) -> Movetext<'w> {
+        Movetext {
+            out,
+            width: 0,
+            glued: true,
+            moves: 0,
+            error: None,
+        }
+    }
+
+    fn push(&mut self, token: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        if !token.starts_with(['{', '(', ')']) {
+            self.moves += 1;
+        }
+        let mut gap = "";
+        if !self.glued && token != ")" {
+            if self.width + 1 + token.len() > 79 {
+                gap = "\n";
+                self.width = 0;
             } else {
-                text.push(' ');
-                width += 1;
+                gap = " ";
+                self.width += 1;
             }
         }
-        text.push_str(token);
-        width += token.len();
-        glued = token == "(";
+        if let Err(e) = self
+            .out
+            .write_all(gap.as_bytes())
+            .and_then(|()| self.out.write_all(token.as_bytes()))
+        {
+            self.error = Some(e);
+        }
+        self.width += token.len();
+        self.glued = token == "(";
     }
-    text
+
+    fn done(self) -> std::io::Result<()> {
+        self.error.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(test)]
@@ -593,21 +633,22 @@ mod tests {
         let (header, indices) = decode(&bytes).unwrap().unwrap();
         let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
         let mut proof = Proof::new(attacker, moves.clone());
-        let (shown, pgn) = super::show(
+        let mut written = Vec::new();
+        let shown = super::show(
             root.clone(),
             attacker,
             moves,
             Default::default(),
             None,
             "",
-            true,
+            Some(&mut written),
             None,
         )
         .unwrap();
         let mut reports = 0;
         assert_eq!(
             proof.pgn(&root, None, &mut |_| reports += 1).unwrap(),
-            pgn.unwrap()
+            String::from_utf8(written).unwrap()
         );
         // Too few moves and comments to report any.
         assert_eq!(
@@ -647,14 +688,15 @@ mod tests {
         let (_, bytes) = small_defended();
         let (header, indices) = decode(&bytes).unwrap().unwrap();
         let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
-        let (shown, pgn) = super::show(
+        let mut written = Vec::new();
+        let shown = super::show(
             root.clone(),
             attacker,
             moves.clone(),
             Default::default(),
             None,
             "",
-            true,
+            Some(&mut written),
             None,
         )
         .unwrap();
@@ -663,7 +705,7 @@ mod tests {
             (Some(3), None)
         );
         assert_eq!(shown["defences"][0][1], 3);
-        let pgn = pgn.unwrap();
+        let pgn = String::from_utf8(written).unwrap();
         assert!(
             pgn.contains("[Result \"1-0\"]") && pgn.contains("}\n1... "),
             "{pgn}"

@@ -303,7 +303,7 @@ Commands:
   prove FEN                searches one position for a win
   bench POSITIONS.jsonl    searches each position of a file, several at a time
   check PROOF...           verifies proofs, independently of the search
-  line PROOF ['MOVES']     shows a proof's lines (--pgn FILE writes its tree)
+  line PROOF ['MOVES']     shows a proof's lines (--pgn FILE writes its tree, as it walks it)
   refine PROOF --out FILE  makes a proof smaller within a budget
   convert PROOF.jsonl...   converts JSON-lines proofs to the compact format
   eval NETWORK < FENS      prints a network's evaluations
@@ -1549,20 +1549,27 @@ fn show_line(
 ) -> Result<Value, String> {
     let tablebase = inputs.tablebase.as_ref();
     let (root, attacker, moves, leaves) = read_moves(input, tablebase)?;
-    let (result, text) = lines::show(
+    // The tree goes straight to its file as it's walked: it can run to
+    // gigabytes, more than memory would hold.
+    let mut file = match pgn {
+        Some(path) => Some(fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        None => None,
+    };
+    let result = lines::show(
         root,
         attacker,
         moves,
         leaves,
         tablebase,
         played,
-        pgn.is_some(),
+        file.as_mut().map(|f| f as &mut dyn std::io::Write),
         until,
-    )?;
-    if let (Some(path), Some(text)) = (pgn, text) {
-        fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    );
+    if let (Err(_), Some(path)) = (&result, pgn) {
+        drop(file);
+        let _ = fs::remove_file(path); // (not a tree cut short)
     }
-    Ok(result)
+    result
 }
 
 /// Runs `job` on each JSONL line of the input with `--workers` threads,
