@@ -210,6 +210,8 @@ def provari_features(exe):
         except Exception:
             text = ""
         _FEATURES[key] = {f for f in ("--outside", "--partial") if f in text}
+        if "as it walks it" in text:
+            _FEATURES[key].add("pgn-streams")  # writes a PGN tree as it goes, in little memory
     return _FEATURES[key]
 
 
@@ -5422,13 +5424,16 @@ class App:
     SPARE_MB = 1024   # memory left free for Windows and other programs when the app starts provari
 
     def _export_need(self, proof):
-        """About the memory provari needs to read a proof out to PGN (for sharing), in MB: it grows
-        with the proof (some 1.5 GB for a 180 KB mate in 53)."""
+        """About the memory provari needs to read a proof out to PGN (for sharing), in MB. A provari
+        that writes the tree as it goes needs little (under 300 MB for a 325 KB mate in 52); an older
+        one holds the whole tree, which grows far faster than the proof (over 6 GB for that one)."""
         try:
             size = os.path.getsize(proof)
         except OSError:
             return 512
-        return max(300, int(size * 9000 / 2 ** 20))
+        if "pgn-streams" in provari_features(self.exe()):
+            return max(300, int(size * 1500 / 2 ** 20))
+        return max(300, int(size * 20000 / 2 ** 20))
 
     def _search_memory(self, wanted):
         """The memory a search gets: what's set, unless less is free. Room is kept for Windows and other
@@ -6574,7 +6579,11 @@ class App:
                 self._share_launch(proof)
                 self._trim_pgn_cache()
             else:
-                msg = (err or out or f"provari exited with code {rc}").strip().splitlines()[-1]
+                lines = [x for x in (err or out or "").strip().splitlines()
+                         if x.strip() and not x.startswith("note: run with")]
+                msg = lines[-1] if lines else f"provari exited with code {rc}"
+                if "memory allocation" in msg or "capacity overflow" in msg or rc in (3221225477, -1073741819):
+                    msg += " (it ran out of memory)"
                 self._share_phase(proof, "Couldn't read the proof: " + msg)
         self.root.after(100, self._share_next_pgn)
 
