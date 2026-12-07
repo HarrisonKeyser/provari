@@ -2496,6 +2496,10 @@ class ShareJob(threading.Thread):
         self.room = 0                  # requests this share may still send before its next round
         os.makedirs(SHARES_DIR, exist_ok=True)
         self.state_path = os.path.join(SHARES_DIR, os.path.basename(proof_path) + ".json")
+        # what AtomicDB had done with each position the share went below, and when such a position
+        # later turned up solved anyway (one JSON object per line): shows whether its searches
+        # really leave them open or only their results are slow to show
+        self.splits_path = os.path.join(SHARES_DIR, os.path.basename(proof_path) + ".splits.jsonl")
         self.state = self._load()
 
     # ---- state
@@ -2926,6 +2930,8 @@ class ShareJob(threading.Thread):
                 raise
             return "open"
         status = (row or {}).get("status") or "UNKNOWN"
+        if status == self.win and k in self.split:
+            self._note_split("solved", node, row, self.state["requested"].get(k))
         if status == self.win:
             self.solved.add(k)
             self.dirty_next.update(self.parents.get(k, ()))
@@ -2957,6 +2963,7 @@ class ShareJob(threading.Thread):
             self.split.add(k)  # analysed and still open: never ask again, try its moves instead
             self._light_ok(k)  # it has been analysed: short defences may follow
             self.splits_now += 1
+            self._note_split("split", node, row, req)
         # look below: the row's move list says which of the proof's moves are already solved
         moves = {m.get("uci"): m for m in (row or {}).get("moves") or []}
         if k in self.split and row and node.value <= self.reach:
@@ -3053,6 +3060,33 @@ class ShareJob(threading.Thread):
                     n = max(n, m.get("searched_nodes") or 0)
                     break
         return n
+
+    def _note_split(self, event, node, row, req):
+        """Write down (splits_path) what AtomicDB said about a position when the share went below
+        it ('split'), or when it later found it solved after all ('solved')."""
+        if self.dry_run:
+            return
+        now = time.time()
+        rec = {"event": event, "t": round(now, 1), "fen": node.fen, "mate_in": node.value,
+               "kind": (req or {}).get("kind"), "status": (row or {}).get("status")}
+        if req:
+            rec["asked_ago"] = round(now - req["t"])
+            if req.get("done_t"):
+                rec["left_queue_ago"] = round(now - req["done_t"])
+                rec["queued_for"] = round(req["done_t"] - req["t"])
+        for f in ("visits", "nodes", "analysis", "backed_plies", "mate", "dtm", "updated", "updated_at"):
+            if row and f in row:
+                rec[f] = row[f]
+        if row:
+            rec["fields"] = sorted(row)  # what else AtomicDB's answer holds
+            moves = row.get("moves") or []
+            rec["moves"] = len(moves)
+            rec["moves_won"] = sum(1 for m in moves if m.get("status") == self.win)
+        try:
+            with open(self.splits_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, default=str) + "\n")
+        except OSError:
+            pass
 
     def _held_back(self, node, k):
         """A short defence waits until its parent has been analysed (that often settles it). A
