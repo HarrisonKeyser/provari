@@ -210,7 +210,7 @@ def provari_features(exe):
         except Exception:
             text = ""
         _FEATURES[key] = {f for f in ("--outside", "--partial") if f in text}
-        if "as it walks it" in text:
+        if "streams its tree" in text:
             _FEATURES[key].add("pgn-streams")  # writes a PGN tree as it goes, in little memory
     return _FEATURES[key]
 
