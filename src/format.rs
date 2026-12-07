@@ -1006,6 +1006,9 @@ fn walk_with<C: Chooser>(
     let board = Position::from_atomic(root);
     let pieces = tablebase.map_or(0, Tablebase::max_pieces);
     let outside = tablebase.and_then(Tablebase::outside);
+    // Verdicts that arrive during the walk wait for its end: one taken
+    // partway through would end lines the file already wrote moves below.
+    let _hold = outside.map(Outside::hold);
     let mut walk = new_walk(&board, attacker, tablebase, outside, pieces, chooser);
     let length = walk.root(&board)?;
     // Tables the proof never needed are not asked of its checkers.
@@ -1406,6 +1409,46 @@ mod tests {
         let (length, m) = short(&pos, white, Some(&tables)).unwrap();
         assert_eq!(length, 2);
         assert_eq!(pos.to_shakmaty(m.unwrap()).to_string(), "Qh4-h6");
+    }
+
+    /// A verdict that arrives while a proof is walked (AtomicDB's, on
+    /// standard input) waits for the walk's end: taken partway through, it
+    /// could end a line at a position whose moves the file wrote the first
+    /// time it met it, and its readers, who know the verdict from the start,
+    /// would lose their place ("move 34 of 33").
+    #[test]
+    fn verdicts_wait_for_a_walk_to_end() {
+        use crate::outside::Outside;
+        let (_, bytes) = encode_jsonl(SMALL, None).unwrap();
+        let (header, indices) = decode(&bytes).unwrap().unwrap();
+        let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
+        let tables = Tablebase::none().with_outside(Outside::new());
+        let outside = tables.outside().unwrap();
+        let mut after = Position::from_atomic(&root);
+        after = after.play(legal_moves(&after)[0]);
+        let verdict = format!("{}\twhite\t3", fen(&after));
+        let after = hash(&after.to_atomic());
+        let mut asked = 0;
+        let (header, indices) = walk(&root, attacker, Some(&tables), |pos| {
+            asked += 1;
+            if asked == 1 {
+                outside.add_line(&verdict).unwrap();
+            }
+            assert_eq!(
+                outside.won(after, Color::White),
+                None,
+                "taken during the walk"
+            );
+            moves
+                .get(&pos.hash())
+                .copied()
+                .flatten()
+                .and_then(|m| super::board_move(pos, &m))
+        })
+        .unwrap();
+        assert!(header.outside.is_empty());
+        assert!(strategy(&header, &indices, None).is_ok());
+        assert_eq!(outside.won(after, Color::White), Some(3), "added after it");
     }
 
     fn circle(pos: &Position, furthest: bool) -> Option<Move> {

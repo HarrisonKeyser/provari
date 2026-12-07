@@ -15,12 +15,15 @@
 //! standard input), so the set takes them through a shared reference: the
 //! filter's words are atomic, and the map sits behind a lock that a lookup
 //! takes only once the filter has its bit, and then only to read. A search
-//! sees a new verdict wherever it next scores that position.
+//! sees a new verdict wherever it next scores that position. A proof's walk
+//! holds them back (`hold`): a verdict met partway through it would end a
+//! line its file wrote moves below the first time, which its readers, who
+//! know the verdict from the start, could not follow.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use shakmaty::{Color, EnPassantMode, fen::Fen, variant::Atomic};
 
@@ -63,6 +66,24 @@ pub struct Outside {
     filter: Vec<AtomicU64>,
     verdicts: RwLock<Map<Verdict>>,
     count: AtomicUsize,
+    /// While walks hold the set (`hold`), how many, and the verdicts that
+    /// arrived meanwhile, added once the last ends.
+    held: Mutex<(usize, Vec<(Atomic, Verdict)>)>,
+}
+
+/// The set held back from new verdicts while it lives (`Outside::hold`).
+pub struct Hold<'a>(&'a Outside);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.0 -= 1;
+        if held.0 == 0 {
+            for (pos, verdict) in std::mem::take(&mut held.1) {
+                self.0.insert(&pos, verdict);
+            }
+        }
+    }
 }
 
 impl Outside {
@@ -73,7 +94,15 @@ impl Outside {
                 .collect(),
             verdicts: RwLock::new(Map::default()),
             count: AtomicUsize::new(0),
+            held: Mutex::new((0, Vec::new())),
         }
+    }
+
+    /// Holds the verdicts back while the guard lives: those that arrive
+    /// meanwhile are added when it, and any other hold, ends.
+    pub fn hold(&self) -> Hold<'_> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).0 += 1;
+        Hold(self)
     }
 
     /// The verdicts of a file, one a line: a FEN, the side that wins
@@ -132,9 +161,20 @@ impl Outside {
         Ok(outside)
     }
 
-    /// Adds a verdict, also while searches read the set: the map first,
-    /// then the filter's bit, so that a lookup that sees the bit finds it.
+    /// Adds a verdict, also while searches read the set, or keeps it for
+    /// later while a walk holds the set (`hold`).
     pub fn add(&self, pos: &Atomic, verdict: Verdict) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 > 0 {
+            held.1.push((pos.clone(), verdict));
+            return;
+        }
+        self.insert(pos, verdict);
+    }
+
+    /// Adds a verdict: the map first, then the filter's bit, so that a lookup
+    /// that sees the bit finds it.
+    fn insert(&self, pos: &Atomic, verdict: Verdict) {
         let hash = crate::search::hash(pos);
         let added = self
             .verdicts
