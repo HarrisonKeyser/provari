@@ -303,7 +303,7 @@ Commands:
   prove FEN                searches one position for a win
   bench POSITIONS.jsonl    searches each position of a file, several at a time
   check PROOF...           verifies proofs, independently of the search
-  line PROOF ['MOVES']     shows a proof's lines (--pgn FILE writes its tree, as it walks it)
+  line PROOF ['MOVES']     shows a proof's lines (--pgn FILE streams its tree)
   refine PROOF --out FILE  makes a proof smaller within a budget
   convert PROOF.jsonl...   converts JSON-lines proofs to the compact format
   eval NETWORK < FENS      prints a network's evaluations
