@@ -2513,6 +2513,7 @@ class ShareJob(threading.Thread):
         self.solved, self.split = set(s["solved"]), set(s["split"])
         self.light_ok = set(s["light_ok"])  # (the list is what's saved; this answers "is it in there" quickly)
         self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
+        self.refused = set()     # keys AtomicDB refused as invalid: left out (see _refused)
         self.offline = False     # previews: no lookups beyond the starting position
         self.capped = False      # a preview stopped looking things up at PREVIEW_LOOKUPS
         self.lookups = 0
@@ -2804,7 +2805,12 @@ class ShareJob(threading.Thread):
                 paced = True  # the workers are busy enough: the rest wait
                 break
             self.to_send.pop(0)
-            self.client.request(fen)
+            try:
+                self.client.request(fen)
+            except AtomicDBError as e:
+                if not self._refused(key, fen, e):
+                    raise
+                continue
             self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
             self.state["sent"] += 1
             self.pending[key] = {"fen": fen}
@@ -2861,12 +2867,27 @@ class ShareJob(threading.Thread):
             self.absent.add(k)
         return cached[0]
 
+    def _refused(self, k, fen, e):
+        """Whether AtomicDB refused this one position (it calls the FEN invalid), rather than failing as
+        a whole: the share then leaves it out and carries on, instead of stopping, and says which."""
+        if isinstance(e, AtomicDBAuthError) or adb_transient(e) or "fen" not in str(e).lower():
+            return False
+        if k not in self.refused:
+            self.refused.add(k)
+            self.log(f"AtomicDB refused a position ({e}); leaving it out: {fen}")
+        return True
+
     def _schedule(self, node, kind, fen=None, value=None):
         """Add a position to this round's requests - never one already asked for, waiting, or listed."""
         fen = fen or node.fen
         k = pos_key(fen)
         if k in self.state["requested"] or k in self.pending or k in self.to_send_keys or k in self.solved:
             return
+        if k in self.refused:
+            return
+        board = k.split()[0]
+        if "K" not in board or "k" not in board:
+            return  # the line is over (a king has exploded): nothing for AtomicDB to search
         self.to_send_keys.add(k)
         self.to_send.append((k, fen, node.value if value is None else value, kind))
 
@@ -2884,11 +2905,26 @@ class ShareJob(threading.Thread):
     def _visit_once(self, node, parent_row, uci, k, pk):
         if k in self.solved:
             return "solved"
+        board = k.split()[0]
+        if "K" not in board or "k" not in board:
+            # a king has exploded: the line is over. AtomicDB takes no position without both kings
+            # ("invalid fen"), so it is never asked; the attacker's capture won it.
+            if ("K" in board) == bool(self.att):
+                self.solved.add(k)
+                return "solved"
+            return "open"
         if k in self.state["conflict"]:
             return "conflict"
         if k in self.pending:
             return "waiting"
-        row = self._query(node, pk)
+        if k in self.refused:
+            return "open"
+        try:
+            row = self._query(node, pk)
+        except AtomicDBError as e:
+            if not self._refused(k, node.fen, e):
+                raise
+            return "open"
         status = (row or {}).get("status") or "UNKNOWN"
         if status == self.win:
             self.solved.add(k)
