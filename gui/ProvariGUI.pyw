@@ -1550,16 +1550,48 @@ class AtomicDBClient:
     """The documented AtomicDB API (see its Site Guide): query, request, my-queue, queue-cancel.
     Calls are spaced out (at most `rate` a second; the server allows 20) and retried on network
     errors, 5xx and 429 with a growing pause.  The spacing is shared by every client in the app,
-    so several shares running at once still stay under the limit together."""
+    so several shares running at once still stay under the limit together; when several are
+    waiting for a turn, the client with the highest `rank` goes first (a share's is its
+    ShareJob.score; everything else - the search working with AtomicDB, the queue watcher, the
+    window - ranks above every share)."""
 
-    _lock = threading.Lock()
+    _turns = threading.Condition()
     _last = [0.0]
+    _waiting = []          # heap of (-rank, ticket): the clients waiting for a turn
+    _tickets = [0]
+    TOP = float("inf")
 
     def __init__(self, base=ATOMICDB_URL, username="", password="", rate=18.0):
         self.base = base.rstrip("/")
         self.username, self.password = username, password
         self.gap = 1.0 / max(0.5, rate)
         self.calls = 0
+        self.rank = self.TOP   # a number, or a function giving one
+
+    def _turn(self):
+        """Wait for this client's turn to call: the gap since the last call has passed and no
+        higher-ranked client is waiting."""
+        import heapq
+        rank = self.rank() if callable(self.rank) else self.rank
+        cv = AtomicDBClient._turns
+        with cv:
+            AtomicDBClient._tickets[0] += 1
+            me = (-rank, AtomicDBClient._tickets[0])
+            heapq.heappush(AtomicDBClient._waiting, me)
+            try:
+                while True:
+                    if AtomicDBClient._waiting[0] == me:
+                        wait = AtomicDBClient._last[0] + self.gap - time.time()
+                        if wait <= 0:
+                            AtomicDBClient._last[0] = time.time()
+                            return
+                        cv.wait(wait)
+                    else:
+                        cv.wait(1.0)
+            finally:
+                AtomicDBClient._waiting.remove(me)
+                heapq.heapify(AtomicDBClient._waiting)
+                cv.notify_all()
 
     def _creds(self):
         return {"username": self.username, "password": self.password}
@@ -1627,11 +1659,7 @@ class AtomicDBClient:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         delay = 5.0
         for attempt in range(5):
-            with self._lock:  # keep calls spaced out
-                wait = self._last[0] + self.gap - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-                self._last[0] = time.time()
+            self._turn()  # keep calls spaced out, the most urgent first
             self.calls += 1
             try:
                 status, raw = self._send("POST" if body is not None else "GET", path, body, headers, timeout)
@@ -1743,6 +1771,7 @@ class RequestPace:
         self.queue = {}                # key -> task, as my-queue last showed it
         self.seen = set()              # keys my-queue has shown
         self.sent = {}                 # key -> (time sent, hint, priority): requests made through take()
+        self.held = {}                 # share -> (its score, when it was last held back): see take()
         self.done = []                 # (time, nodes) of requests that left the queue
         self.waits = []                # (time, seconds from request to done) of ours
         self.cost = {}                 # hint bucket -> nodes a request of it took (moving average)
@@ -1815,30 +1844,52 @@ class RequestPace:
             return n * self.NOMINAL, n
         return (v or 0) * self.TARGET, None
 
-    def take(self, key, hint=None, priority=0):
+    HELD = 6.0  # seconds a share held back keeps its claim (shares try again every couple of seconds)
+
+    def take(self, key, hint=None, priority=0, who=None, score=0.0):
         """May a request for this position (`hint`: its mate distance, if known) go now? Counts it
         if so: call only when about to send it. `priority` 1 for the search running now, 0 for
-        shares (see the class)."""
+        shares (see the class). Among shares (`who`, with its `score`), when the queue has room
+        for only some, the one with the highest score goes first: a share that was held back in
+        the last few seconds keeps any lower-scored share from taking the room it is waiting for."""
         now = time.time()
         with self.lock:
-            self.last_use = now
-            if priority:
-                self.last_priority = now
-            if self.started is None:
-                self.started = now
-            if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self._run, daemon=True)
-                self.thread.start()
-            if self.enabled:
-                nodes, count = self._backlog(now, priority)
-                most_nodes, most_count = self._allowed(now)
-                if count >= self.FLOOR:  # (below the floor, a request always goes)
-                    if most_count is not None and count >= most_count:
-                        return False
-                    if nodes + self.expected(hint) > most_nodes:
-                        return False
-            self.sent[key] = (now, hint, priority)
-            return True
+            if who is not None and not self._first(who, score, now):
+                return False
+            if who is not None:
+                self.held.pop(who, None)
+            return self._take(key, hint, priority, now, who, score)
+
+    def _first(self, who, score, now):
+        """Whether no higher-scored share is waiting for room (held back lately)."""
+        for other, (sc, t) in list(self.held.items()):
+            if now - t > self.HELD:
+                del self.held[other]
+            elif other != who and sc > score:
+                self.held[who] = (score, now)
+                return False
+        return True
+
+    def _take(self, key, hint, priority, now, who, score):
+        self.last_use = now
+        if priority:
+            self.last_priority = now
+        if self.started is None:
+            self.started = now
+        if self.thread is None or not self.thread.is_alive():
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        if self.enabled:
+            nodes, count = self._backlog(now, priority)
+            most_nodes, most_count = self._allowed(now)
+            if count >= self.FLOOR:  # (below the floor, a request always goes)
+                if (most_count is not None and count >= most_count) or \
+                        nodes + self.expected(hint) > most_nodes:
+                    if who is not None:
+                        self.held[who] = (score, now)
+                    return False
+        self.sent[key] = (now, hint, priority)
+        return True
 
     def describe(self, priority=0):
         now = time.time()
@@ -2492,6 +2543,8 @@ class ShareJob(threading.Thread):
         self.grace = max(30.0, poll * 0.75)  # after an analysis lands, time for AtomicDB to back it up
         self.min_age = 30.0                  # a request younger than this may not show in the queue yet
         self.samples = []
+        self.score = 0.0   # how soon this share should get AtomicDB's attention (see _rescore)
+        self.client.rank = lambda: self.score
         self.stop_event, self.poke = threading.Event(), threading.Event()
         self.room = 0                  # requests this share may still send before its next round
         os.makedirs(SHARES_DIR, exist_ok=True)
@@ -2514,6 +2567,7 @@ class ShareJob(threading.Thread):
         self.light_ok = set(s["light_ok"])  # (the list is what's saved; this answers "is it in there" quickly)
         self.rows = {}           # key -> (row, round it was read): AtomicDB's answers, reused until stale
         self.refused = set()     # keys AtomicDB refused as invalid: left out (see _refused)
+        self.resend = set()      # keys queued to be asked for again (see _schedule's again)
         self.offline = False     # previews: no lookups beyond the starting position
         self.capped = False      # a preview stopped looking things up at PREVIEW_LOOKUPS
         self.lookups = 0
@@ -2551,6 +2605,7 @@ class ShareJob(threading.Thread):
             self.loss = "BLACK_WIN" if self.att else "WHITE_WIN"
             self.emit(phase="planning")
             self._plan()
+            self._rescore(self.total)  # nothing known solved yet: a first claim, until a round shows more
             if self.dry_run:
                 # A preview doesn't go through every position of a big proof one lookup at a time (that
                 # could take hours). Top-down looks up what its first round would - the starting position,
@@ -2703,6 +2758,23 @@ class ShareJob(threading.Thread):
         self.emit(plan=self.total, length=self.tree.length,
                   parts=len(self.tops) if self.tree.partial else None)
 
+    def memory_mb(self):
+        """About the memory this share holds while it runs, in MB: the PGN's index (read whole),
+        and the positions it keeps track of (some 3 KB each)."""
+        try:
+            idx = os.path.getsize(self.pgn_path + ".idx")
+        except OSError:
+            idx = 0
+        return idx / 2 ** 20 + len(self.canon) * 3 / 1024
+
+    def _rescore(self, left):
+        """The share's claim on AtomicDB's attention when shares compete for it (API calls, and
+        room in the queue): the memory finishing it would free, per position it still needs.
+        A share that is nearly done, or holds a lot of memory, goes first, so shares finish -
+        and let their memory go - one after another rather than all crawling together."""
+        self.score = self.memory_mb() / (left + 1)
+        self.state["score"] = round(self.score, 3)
+
     def _progress(self):
         # positions still needed: the planned ones reachable from the start without passing a solved one
         left, stack, seen = 0, list(self.tops), {pos_key(t.fen) for t in self.tops}
@@ -2719,6 +2791,7 @@ class ShareJob(threading.Thread):
                         seen.add(ck)
                         stack.append(c)
         done = self.total - left
+        self._rescore(left)
         req = self.state["requested"]
         now = time.time()
         self.samples = [(t, d) for t, d in self.samples if now - t < 3 * 3600] + [(now, done)]
@@ -2798,10 +2871,11 @@ class ShareJob(threading.Thread):
         pace = REQUEST_PACE
         while self.to_send and self.room > 0 and not self.stop_event.is_set():
             key, fen, value, kind = self.to_send[0]
-            if key in self.state["requested"] or key in self.pending or key in self.solved:
+            if (key in self.state["requested"] and key not in self.resend) or key in self.pending \
+                    or key in self.solved:
                 self.to_send.pop(0)
                 continue
-            if pace is not None and not pace.take(key, value):
+            if pace is not None and not pace.take(key, value, who=id(self), score=self.score):
                 paced = True  # the workers are busy enough: the rest wait
                 break
             self.to_send.pop(0)
@@ -2811,6 +2885,10 @@ class ShareJob(threading.Thread):
                 if not self._refused(key, fen, e):
                     raise
                 continue
+            if key in self.resend:
+                self.resend.discard(key)
+                self.state.setdefault("resent", {})[key] = time.time()
+                self.state.setdefault("backing", {})[key] = 0
             self.state["requested"][key] = {"t": time.time(), "fen": fen, "kind": kind, "value": value}
             self.state["sent"] += 1
             self.pending[key] = {"fen": fen}
@@ -2877,12 +2955,16 @@ class ShareJob(threading.Thread):
             self.log(f"AtomicDB refused a position ({e}); leaving it out: {fen}")
         return True
 
-    def _schedule(self, node, kind, fen=None, value=None):
-        """Add a position to this round's requests - never one already asked for, waiting, or listed."""
+    def _schedule(self, node, kind, fen=None, value=None, again=False):
+        """Add a position to this round's requests - never one already asked for (unless `again`),
+        waiting, or listed."""
         fen = fen or node.fen
         k = pos_key(fen)
-        if k in self.state["requested"] or k in self.pending or k in self.to_send_keys or k in self.solved:
+        if (k in self.state["requested"] and not again) or k in self.pending or k in self.to_send_keys \
+                or k in self.solved:
             return
+        if again:
+            self.resend.add(k)
         if k in self.refused:
             return
         board = k.split()[0]
@@ -2998,8 +3080,14 @@ class ShareJob(threading.Thread):
                     # rounds, ask for the position once more as a last resort (that makes it look again)
                     wait = self.state.setdefault("backing", {})
                     wait[k] = wait.get(k, 0) + 1
+                    resent = self.state.setdefault("resent", {})
                     if wait[k] >= 4 and req is None:
                         self._schedule(node, "backing")
+                    elif wait[k] >= 4 and req.get("done_t") and time.time() - resent.get(k, 0) > 6 * 3600:
+                        # requested before (when what's below wasn't solved yet), so the request
+                        # above won't repeat it: ask once more now that it is - and again only if
+                        # it is still open hours later
+                        self._schedule(node, "backing", again=True)
             elif req is None:
                 wait = self.state.setdefault("backing", {})
                 wait[k] = wait.get(k, 0) + 1
