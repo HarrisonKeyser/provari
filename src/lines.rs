@@ -20,7 +20,8 @@ use crate::walk::{self, Ending, Leaves};
 /// most attacker moves the defender can last from there, the proof's move,
 /// each defence with the attacker moves it lasts, longest first, and a
 /// longest line. With `pgn`, the proof's tree from there too, as PGN, ending
-/// its lines where the proof wins within `until` attacker moves.
+/// its lines where the proof wins within `until` attacker moves; with
+/// `graph`, its positions from there, each once (see `Lines::graph`).
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     root: Atomic,
@@ -30,6 +31,7 @@ pub fn show(
     tablebase: Option<&Tablebase>,
     played: &str,
     pgn: Option<&mut dyn Write>,
+    graph: Option<&mut dyn Write>,
     until: Option<u32>,
 ) -> Result<Value, String> {
     let mut proof = Proof::with_leaves(attacker, moves, leaves);
@@ -129,6 +131,10 @@ pub fn show(
         line.push(format!("({})", lines.proof.end_words(&here, tablebase)));
     }
     result["line"] = json!(line.join(" "));
+    if let Some(out) = graph {
+        let positions = lines.graph(pos.clone(), &fen, out)?;
+        result["graph_positions"] = json!(positions);
+    }
     if let Some(out) = pgn {
         let moves = lines.tree(pos, &fen, out)?;
         result["pgn_moves"] = json!(moves);
@@ -461,6 +467,113 @@ impl Lines<'_> {
         Ok(moves)
     }
 
+    /// Writes the proof's positions from `pos`, whose FEN is `fen`, to `out`,
+    /// each once, however many lines reach it (a PGN tree repeats everything
+    /// below a position for each line that transposes into it, and can run
+    /// to gigabytes where this stays near the proof's own size), and returns
+    /// how many it wrote. JSON lines: first `{"graph": 1, "fen", "attacker"}`;
+    /// then each position, numbered from 0 (the start) in the order written,
+    /// as `[fen, comment, moves]`, `moves` the tree's moves from there in its
+    /// order (the proof's move; or the longest defence, then the others but
+    /// those after which the attacker wins at once), each `[san, uci, n]`,
+    /// `n` the position it reaches; last `{"positions": count}`, so that a
+    /// file cut short shows. `comment` is what the tree's comments say there:
+    /// how many attacker moves a defence lasts ("mate in N", or "open, at
+    /// least N" where a line below ends open), then how a line ends where the
+    /// proof plays on no further ("tablebase win", "outside verdict: ...",
+    /// "open"), or "".
+    fn graph(&mut self, root: Atomic, fen: &str, out: &mut dyn Write) -> Result<usize, String> {
+        let attacker = self.proof.attacker;
+        let fail = |e: std::io::Error| e.to_string();
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
+        let side = if attacker.is_white() {
+            "white"
+        } else {
+            "black"
+        };
+        writeln!(
+            out,
+            "{}",
+            json!({ "graph": 1, "fen": fen, "attacker": side })
+        )
+        .map_err(fail)?;
+        let mut numbers = std::collections::HashMap::new();
+        numbers.insert(search::hash(&root), 0usize);
+        let mut queue = std::collections::VecDeque::from([(root, false)]);
+        let mut written = 0usize;
+        // Numbered as they're first reached, and written in that order.
+        while let Some((pos, replied)) = queue.pop_front() {
+            let mut comment = Vec::new();
+            if replied {
+                let length = if self.open(&pos) {
+                    walk::measure(
+                        &pos,
+                        attacker,
+                        &self.proof.moves,
+                        self.tablebase,
+                        &mut self.proof.walk,
+                    )?
+                    .length
+                } else {
+                    0
+                };
+                comment.push(self.proof.lasts_comment(&pos, length, self.tablebase));
+            }
+            let mut next = Vec::new();
+            if self.open(&pos) {
+                if pos.turn() == attacker {
+                    match self.proof_move(&pos)? {
+                        Some(m) => next.push(m),
+                        None => comment.push(self.proof.end_comment(&pos, self.tablebase)),
+                    }
+                } else {
+                    let replies = self.replies(&pos)?;
+                    for (i, &(_, reply)) in replies.iter().enumerate() {
+                        let mut after = pos.clone();
+                        after.play_unchecked(reply);
+                        if i == 0 || !self.wins_at_once(&after)? {
+                            next.push(reply);
+                        }
+                    }
+                    if next.is_empty() {
+                        comment.push(self.proof.end_comment(&pos, self.tablebase));
+                    }
+                }
+            }
+            let mut moves = Vec::new();
+            for m in next {
+                let mut after = pos.clone();
+                after.play_unchecked(m);
+                let key = search::hash(&after);
+                let count = numbers.len();
+                let n = *numbers.entry(key).or_insert_with(|| {
+                    queue.push_back((after.clone(), pos.turn() != attacker));
+                    count
+                });
+                moves.push(json!([
+                    SanPlus::from_move(pos.clone(), m).to_string(),
+                    m.to_uci(shakmaty::CastlingMode::Standard).to_string(),
+                    n
+                ]));
+            }
+            let comment = comment
+                .iter()
+                .map(|c| c.trim_start_matches('{').trim_end_matches('}'))
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let here = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
+            writeln!(out, "{}", json!([here, comment, moves])).map_err(fail)?;
+            written += 1;
+            if written.is_multiple_of(4096) {
+                (self.report)(written as u64);
+            }
+        }
+        writeln!(out, "{}", json!({ "positions": written })).map_err(fail)?;
+        out.flush().map_err(fail)?;
+        Ok(written)
+    }
+
     /// Writes a move or a comment of the tree, and reports every few
     /// thousand.
     fn write(&mut self, tokens: &mut Movetext, token: String) {
@@ -614,10 +727,13 @@ impl<'w> Movetext<'w> {
 
 #[cfg(test)]
 mod tests {
-    use shakmaty::{Position as _, uci::UciMove, variant::Atomic};
+    use serde_json::Value;
+    use shakmaty::san::SanPlus;
+    use shakmaty::{EnPassantMode, Position as _, fen::Fen, uci::UciMove, variant::Atomic};
 
     use super::Proof;
     use crate::format::{SMALL, decode, encode_jsonl, small_defended, strategy};
+    use crate::search;
 
     fn play(pos: &Atomic, uci: &str) -> Atomic {
         let m = uci.parse::<UciMove>().unwrap().to_move(pos).unwrap();
@@ -643,6 +759,7 @@ mod tests {
             "",
             Some(&mut written),
             None,
+            None,
         )
         .unwrap();
         let mut reports = 0;
@@ -655,6 +772,75 @@ mod tests {
             (reports, shown["pgn_moves"].as_u64().unwrap() < 4096),
             (0, true)
         );
+    }
+
+    /// `--graph` writes each position once, numbered as first reached, with
+    /// the tree's moves from it, each leading to the position it reaches.
+    #[test]
+    fn writes_each_position_once() {
+        let (_, bytes) = encode_jsonl(SMALL, None).unwrap();
+        let (header, indices) = decode(&bytes).unwrap().unwrap();
+        let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
+        let mut written = Vec::new();
+        let shown = super::show(
+            root.clone(),
+            attacker,
+            moves.clone(),
+            Default::default(),
+            None,
+            "",
+            None,
+            Some(&mut written),
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(written).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let count = shown["graph_positions"].as_u64().unwrap() as usize;
+        assert_eq!(rows.len(), count + 2);
+        assert_eq!(rows[0]["graph"], 1);
+        assert_eq!(rows[0]["attacker"], "white");
+        assert_eq!(rows[count + 1]["positions"], count);
+        let fen_of = |pos: &Atomic| Fen::from_position(pos, EnPassantMode::Legal).to_string();
+        assert_eq!(rows[1][0], fen_of(&root));
+        let mut fens = std::collections::HashSet::new();
+        let mut defences = 0;
+        for row in &rows[1..=count] {
+            let fen: Fen = row[0].as_str().unwrap().parse().unwrap();
+            let pos: Atomic = fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+            assert!(fens.insert(search::hash(&pos)), "a position written twice");
+            let moves = row[2].as_array().unwrap();
+            if pos.turn() == attacker {
+                assert!(moves.len() <= 1);
+            } else {
+                defences += moves.len();
+            }
+            for m in moves {
+                let next = play(&pos, m[1].as_str().unwrap());
+                let n = m[2].as_u64().unwrap() as usize;
+                assert_eq!(rows[1 + n][0], fen_of(&next));
+                assert_eq!(
+                    SanPlus::from_move(
+                        pos.clone(),
+                        m[1].as_str()
+                            .unwrap()
+                            .parse::<UciMove>()
+                            .unwrap()
+                            .to_move(&pos)
+                            .unwrap()
+                    )
+                    .to_string(),
+                    m[0].as_str().unwrap()
+                );
+            }
+        }
+        assert!(defences > 1);
+        // The root's comment is the tree's: none; a defence's says how long it lasts.
+        assert_eq!(rows[1][1], "");
+        assert!(text.contains("mate in "), "{text}");
     }
 
     /// The attacker moves the page shows: 4 at the root, one fewer after the
@@ -697,6 +883,7 @@ mod tests {
             None,
             "",
             Some(&mut written),
+            None,
             None,
         )
         .unwrap();

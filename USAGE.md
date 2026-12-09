@@ -128,6 +128,12 @@ the memory its walks may take, 2,000 positions a MB, shared among
 proof's move, every defence with the moves it lasts, and a longest line.
 `--pgn FILE` writes the proof's tree for a PGN viewer, and `--until N` stops
 its lines once the proof wins within N moves, which keeps the tree small.
+A tree repeats everything below a position for each line that transposes
+into it, so a proof of a few hundred KB can make a PGN of many GB;
+`--graph FILE` writes each position once instead, as JSON lines: a header
+`{"graph": 1, "fen", "attacker"}`, then each position numbered from 0 (the
+start) as `[fen, comment, [[san, uci, n], ...]]` with the tree's moves from it
+and the positions they reach, then `{"positions": count}`.
 For a partial proof, `open_defences` lists the defences whose lines are not
 all proven yet (the others' lengths are exact; theirs are lower bounds).
 

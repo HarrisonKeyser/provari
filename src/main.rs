@@ -114,6 +114,8 @@ struct Options {
     out: Option<PathBuf>,
     /// Where `provari line` writes the proof's tree as PGN.
     pgn: Option<PathBuf>,
+    /// Where `provari line` writes the proof's positions, each once.
+    graph: Option<PathBuf>,
     /// Where `provari line --pgn` stops the tree: at positions the proof wins
     /// within this many attacker moves.
     until: Option<u32>,
@@ -303,7 +305,7 @@ Commands:
   prove FEN                searches one position for a win
   bench POSITIONS.jsonl    searches each position of a file, several at a time
   check PROOF...           verifies proofs, independently of the search
-  line PROOF ['MOVES']     shows a proof's lines (--pgn FILE streams its tree)
+  line PROOF ['MOVES']     shows a proof's lines (--pgn, --graph FILE: to files)
   refine PROOF --out FILE  makes a proof smaller within a budget
   convert PROOF.jsonl...   converts JSON-lines proofs to the compact format
   eval NETWORK < FENS      prints a network's evaluations
@@ -355,6 +357,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         workers: 1,
         out: None,
         pgn: None,
+        graph: None,
         until: None,
         variant: "atomic".to_owned(),
         table: None,
@@ -418,6 +421,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
             "--proofs" => options.proofs = Some(value()?.into()),
             "--out" => options.out = Some(value()?.into()),
             "--pgn" => options.pgn = Some(value()?.into()),
+            "--graph" => options.graph = Some(value()?.into()),
             "--until" => options.until = Some(value()?.parse().map_err(|_| "bad --until")?),
             "--variant" => match value()?.as_str() {
                 variant @ ("atomic" | "antichess") => options.variant = variant.to_owned(),
@@ -1512,7 +1516,7 @@ fn read_moves(
 }
 
 /// Shows a checked proof's lines: `provari line PROOF [MOVES]
-/// [--tablebases DIR] [--pgn FILE [--until N]]` plays MOVES from its root
+/// [--tablebases DIR] [--pgn FILE [--until N]] [--graph FILE]` plays MOVES from its root
 /// (SAN or UCI, move numbers allowed) and prints, against the proof's moves,
 /// the most attacker moves the defender can last from there, the proof's
 /// move, each defence with the attacker moves it lasts, longest first, and a
@@ -1526,11 +1530,12 @@ fn line(args: &[String]) -> Result<(), String> {
         .ok_or("usage: provari line PROOF [MOVES]")?;
     let inputs = Inputs::open(&options, false)?;
     let pgn = options.pgn.as_deref();
+    let graph = options.graph.as_deref();
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn_scoped(scope, || {
-                show_line(input, &played.join(" "), &inputs, pgn, options.until)
+                show_line(input, &played.join(" "), &inputs, pgn, graph, options.until)
             })
             .expect("cannot start the walk")
             .join()
@@ -1545,16 +1550,21 @@ fn show_line(
     played: &str,
     inputs: &Inputs,
     pgn: Option<&Path>,
+    graph: Option<&Path>,
     until: Option<u32>,
 ) -> Result<Value, String> {
     let tablebase = inputs.tablebase.as_ref();
     let (root, attacker, moves, leaves) = read_moves(input, tablebase)?;
     // The tree goes straight to its file as it's walked: it can run to
     // gigabytes, more than memory would hold.
-    let mut file = match pgn {
-        Some(path) => Some(fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?),
-        None => None,
+    let create = |path: Option<&Path>| match path {
+        Some(path) => fs::File::create(path)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(None),
     };
+    let mut pgn_file = create(pgn)?;
+    let mut graph_file = create(graph)?;
     let result = lines::show(
         root,
         attacker,
@@ -1562,12 +1572,16 @@ fn show_line(
         leaves,
         tablebase,
         played,
-        file.as_mut().map(|f| f as &mut dyn std::io::Write),
+        pgn_file.as_mut().map(|f| f as &mut dyn std::io::Write),
+        graph_file.as_mut().map(|f| f as &mut dyn std::io::Write),
         until,
     );
-    if let (Err(_), Some(path)) = (&result, pgn) {
-        drop(file);
-        let _ = fs::remove_file(path); // (not a tree cut short)
+    if result.is_err() {
+        // (not a file cut short)
+        drop((pgn_file, graph_file));
+        for path in [pgn, graph].into_iter().flatten() {
+            let _ = fs::remove_file(path);
+        }
     }
     result
 }
@@ -1824,7 +1838,8 @@ mod tests {
         );
         // Its lines say which defences are left open, as a list of moves
         // (the ones whose lines are all proven aren't in it).
-        let shown = super::show_line(partial.to_str().unwrap(), "", &inputs, None, None).unwrap();
+        let shown =
+            super::show_line(partial.to_str().unwrap(), "", &inputs, None, None, None).unwrap();
         let open = shown["open_defences"]
             .as_array()
             .expect("open defences listed");
