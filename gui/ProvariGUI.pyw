@@ -210,8 +210,10 @@ def provari_features(exe):
         except Exception:
             text = ""
         _FEATURES[key] = {f for f in ("--outside", "--partial") if f in text}
-        if "streams its tree" in text:
+        if "streams its tree" in text or "--graph" in text:
             _FEATURES[key].add("pgn-streams")  # writes a PGN tree as it goes, in little memory
+        if "--graph" in text:
+            _FEATURES[key].add("graph")  # writes a proof's positions, each once (see GraphProof)
     return _FEATURES[key]
 
 
@@ -939,6 +941,180 @@ class LazyProof:
             else:
                 break
         return [(san, comment, p)] + sibs
+
+
+class GraphNode:
+    """A position of a proof read from provari's position graph (`provari line --graph`), reached
+    along one line: the same face as LazyNode's, but every position is stored once in the file,
+    however many lines reach it."""
+
+    __slots__ = ("tree", "parent", "id", "san", "uci", "turn_before", "number", "_children", "_move", "_fen")
+
+    def __init__(self, tree, parent, id, san, uci, turn_before, number):
+        self.tree, self.parent, self.id, self.san, self.uci = tree, parent, id, san, uci
+        self.turn_before, self.number = turn_before, number
+        self._children = self._move = None
+        self._fen = tree.fen_of(id)
+
+    @property
+    def move(self):
+        if self._move is None and self.uci:
+            self._move = chess.Move.from_uci(self.uci)
+        return self._move
+
+    @property
+    def fen(self):
+        return self._fen
+
+    @property
+    def comment(self):
+        return self.tree.row(self.id)[1]
+
+    @property
+    def children(self):
+        if self._children is None:
+            turn = not self.turn_before
+            number = self.number + (1 if self.parent is not None and self.turn_before == chess.BLACK else 0)
+            self._children = [GraphNode(self.tree, self, c, san, uci, turn, number)
+                              for san, uci, c in self.tree.row(self.id)[2]]
+        return self._children
+
+    @property
+    def value(self):
+        return self.tree.value_of(self.id)
+
+    @property
+    def open(self):
+        return self.tree.open_of(self.id)
+
+    def path(self):
+        out, n = [], self
+        while n.parent is not None:
+            out.append(n)
+            n = n.parent
+        return out[::-1]
+
+
+class GraphProof:
+    """provari's position graph of a proof (`provari line --graph`): each position once, with
+    its FEN, comment and moves, one JSON line each. Lines are read from the file as positions are
+    visited; only where each line starts is kept in memory. Replaces the PGN tree, which repeats
+    everything below a position for every line that transposes into it and can run to many
+    gigabytes (with an index to match) for a proof of a few hundred kilobytes."""
+
+    def __init__(self, graph_path, proof_path, progress=None):
+        import mmap
+        from array import array
+        self.path = proof_path
+        self.partial = "-partial" in os.path.basename(proof_path or "")
+        self._file = open(graph_path, "rb")
+        self.mm = mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        end = mm.find(b"\n")
+        head = json.loads(mm[:end])
+        if head.get("graph") != 1:
+            raise ValueError("not a proof graph provari wrote")
+        first = chess.variant.AtomicBoard(head["fen"])
+        self.fen = first.fen()
+        self.attacker = head.get("attacker") == "white"
+        starts, pos, total, k = array("q"), end + 1, len(mm) or 1, 0
+        while pos < len(mm) and mm[pos:pos + 1] == b"[":
+            starts.append(pos)
+            pos = mm.find(b"\n", pos) + 1
+            if pos == 0:
+                raise ValueError("the proof graph is cut short")
+            k += 1
+            if progress and k % 200000 == 0:
+                progress(pos / total)
+        tail = json.loads(mm[pos:mm.find(b"\n", pos)] or b"{}")
+        if tail.get("positions") != len(starts):
+            raise ValueError("the proof graph is cut short")
+        self.starts = starts
+        self.index_bytes = len(starts) * starts.itemsize
+        self._values = array("i", [-1]) * len(starts)   # each position's value, once worked out
+        self._opens = bytearray(len(starts))             # 0 not yet known, 1 closed, 2 open
+        self._last = (-1, None)
+        self.root = GraphNode(self, None, 0, "", "", not first.turn, first.fullmove_number)
+
+    def close(self):
+        try:
+            self.mm.close()
+            self._file.close()
+        except Exception:
+            pass
+
+    def row(self, i):
+        """Position i's [fen, comment, [[san, uci, position], ...]]."""
+        if self._last[0] == i:
+            return self._last[1]
+        s = self.starts[i]
+        row = json.loads(self.mm[s:self.mm.find(b"\n", s)])
+        self._last = (i, row)
+        return row
+
+    def fen_of(self, i):
+        return self.row(i)[0]
+
+    @property
+    def length(self):
+        return self.value_of(0)
+
+    def value_of(self, i):
+        """The attacker's moves still to come along the longest line from position i (its 'mate
+        in N', or worked out from below)."""
+        if self._values[i] >= 0:
+            return self._values[i]
+        stack = [i]
+        while stack:
+            j = stack[-1]
+            if self._values[j] >= 0:
+                stack.pop()
+                continue
+            fen, comment, moves = self.row(j)
+            m = re.search(r"mate in (\d+)", comment)
+            if m:
+                self._values[j] = int(m.group(1))
+                stack.pop()
+                continue
+            todo = [c for _, _, c in moves if self._values[c] < 0]
+            if todo:
+                stack.extend(todo)
+                continue
+            add = 1 if (fen.split()[1] == "w") == self.attacker else 0
+            self._values[j] = max((add + self._values[c] for _, _, c in moves), default=0)
+            stack.pop()
+        return self._values[i]
+
+    def open_of(self, i):
+        """Whether a line below position i ends open (a partial proof's)."""
+        if self._opens[i]:
+            return self._opens[i] == 2
+        stack = [i]
+        while stack:
+            j = stack[-1]
+            if self._opens[j]:
+                stack.pop()
+                continue
+            _, comment, moves = self.row(j)
+            note = proof_note(comment)
+            if note == "open":
+                self._opens[j] = 2
+            elif note == "outside" or "mate in" in comment or not self.partial:
+                self._opens[j] = 1
+            else:
+                todo = [c for _, _, c in moves if not self._opens[c]]
+                if todo:
+                    stack.extend(todo)
+                    continue
+                self._opens[j] = 2 if any(self._opens[c] == 2 for _, _, c in moves) else 1
+            stack.pop()
+        return self._opens[i] == 2
+
+
+def open_proof(export_path, proof_path, progress=None):
+    """A proof's export, opened for exploring or sharing: a position graph, or an older PGN tree."""
+    if export_path.endswith(".graph"):
+        return GraphProof(export_path, proof_path, progress)
+    return LazyProof(export_path, proof_path, progress)
 
 
 class BoardView(ttk.Frame):
@@ -2599,7 +2775,7 @@ class ShareJob(threading.Thread):
     # ---- main loop
     def run(self):
         try:
-            self.tree = LazyProof(self.pgn_path, self.proof_path)
+            self.tree = open_proof(self.pgn_path, self.proof_path)
             self.att = self.tree.attacker
             self.win = "WHITE_WIN" if self.att else "BLACK_WIN"
             self.loss = "BLACK_WIN" if self.att else "WHITE_WIN"
@@ -2678,7 +2854,7 @@ class ShareJob(threading.Thread):
                 ck = pos_key(c._fen)
                 one = self.canon.setdefault(ck, c)
                 self.parents.setdefault(ck, set()).add(k)
-                got.append((c._move.uci(), one))
+                got.append((c.move.uci(), one))
                 kept.append(one)
             node._children = kept  # the repeated copies (and everything they would read) are let go
             self.kids[k] = got
@@ -2759,12 +2935,15 @@ class ShareJob(threading.Thread):
                   parts=len(self.tops) if self.tree.partial else None)
 
     def memory_mb(self):
-        """About the memory this share holds while it runs, in MB: the PGN's index (read whole),
-        and the positions it keeps track of (some 3 KB each)."""
-        try:
-            idx = os.path.getsize(self.pgn_path + ".idx")
-        except OSError:
-            idx = 0
+        """About the memory this share holds while it runs, in MB: its proof's index (where each
+        position, or each variation of a PGN, starts in the file: read whole), and the positions
+        it keeps track of (some 3 KB each)."""
+        idx = getattr(self.tree, "index_bytes", None)
+        if idx is None:
+            try:
+                idx = os.path.getsize(self.pgn_path + ".idx")
+            except OSError:
+                idx = 0
         return idx / 2 ** 20 + len(self.canon) * 3 / 1024
 
     def _rescore(self, left):
@@ -4440,7 +4619,7 @@ class App:
             self._aux_status("Still opening the last proof - one moment.")
             return
         os.makedirs(CACHE_DIR, exist_ok=True)
-        pgn = os.path.join(CACHE_DIR, os.path.basename(path) + ".pgn")
+        pgn, flag = self._proof_export(path)
         self.pending_pgnload = (path, pgn)
         if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and os.path.getmtime(pgn) >= os.path.getmtime(path):
             return self._index_proof(path, pgn)  # exported before: no need to run provari again
@@ -4448,7 +4627,16 @@ class App:
         self._aux_status("Reading the proof...")
         self.write_log("")
         self.write_log(f"Opening {os.path.basename(path)} for exploring", "head")
-        self._run_aux([exe, "line", path, "--pgn", pgn] + self.tb_read_args(), "pgnload")
+        self._run_aux([exe, "line", path, flag, pgn] + self.tb_read_args(), "pgnload")
+
+    def _proof_export(self, proof):
+        """Where a proof's export for exploring and sharing goes, and provari's option for it: its
+        position graph, where provari writes one (each position once: some MB), else its PGN tree
+        (which repeats transposed lines and can run to many GB)."""
+        base = os.path.join(CACHE_DIR, os.path.basename(proof))
+        if "graph" in provari_features(self.exe()):
+            return base + ".graph", "--graph"
+        return base + ".pgn", "--pgn"
 
     def _forget_pgn(self, pgn):
         """Close any open proof that reads this export (Windows can't overwrite an open file)."""
@@ -4477,7 +4665,7 @@ class App:
 
         def work():
             try:
-                tree = LazyProof(pgn, path, progress if size > 20 * 2**20 else None)
+                tree = open_proof(pgn, path, progress if size > 20 * 2**20 else None)
                 tree.length  # read the first position now, off the window's thread
                 self.runner.q.put(("proof", path, tree))
             except Exception as e:  # noqa
@@ -4505,13 +4693,16 @@ class App:
     PGN_CACHE_BYTES = 3 * 1024 ** 3     # ... and at most this much of them (with their indexes)
 
     def _trim_pgn_cache(self):
-        """PGN exports of proofs (with their .idx) are only a cache: provari writes them again from
-        the .pvr whenever they're needed, and a big proof's export can run to a gigabyte. Kept: the
-        ones a proof open in the explorer or a share that is running, waiting or paused (it will
-        carry on) reads. Deleted: the ones of shares that have finished, and beyond the most recently
-        used few (PGN_CACHE_FILES, PGN_CACHE_BYTES), the rest."""
+        """Exports of proofs (position graphs, or PGN trees with their .idx) are only a cache:
+        provari writes them again from the .pvr whenever they're needed, and a big proof's PGN can
+        run to many gigabytes. Kept: the ones a proof open in the explorer or a share that is
+        running, waiting or paused (it will carry on) reads. Deleted: the ones of shares that have
+        finished, and beyond the most recently used few (PGN_CACHE_FILES, PGN_CACHE_BYTES), the
+        rest - among them the PGNs of proofs now read as graphs."""
         def export(proof):
-            return os.path.normcase(os.path.join(CACHE_DIR, os.path.basename(proof) + ".pgn"))
+            rec = self.shares.get(proof) or {}
+            path = rec["args"][4] if rec.get("args") else self._proof_export(proof)[0]
+            return os.path.normcase(path)
         keep, done = set(), set()
         for _, tree in self._proof_cache.values():
             if getattr(tree, "_file", None):
@@ -4521,12 +4712,13 @@ class App:
                 continue
             if self._share_alive(proof) or proof in self._sharepgn_wait or proof == self._sharepgn_for:
                 keep.add(export(proof))
-            elif (load_json(self._share_state_path(proof), {}) or {}).get("finished"):
+            elif self._share_summary(proof).get("finished"):
                 done.add(export(proof))
             else:
                 keep.add(export(proof))  # paused or previewed: Start sharing reads it again
         try:
-            files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".pgn")),
+            files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR)
+                            if f.endswith(".pgn") or f.endswith(".graph")),
                            key=os.path.getmtime, reverse=True)
         except OSError:
             return
@@ -5555,7 +5747,10 @@ class App:
             size = os.path.getsize(proof)
         except OSError:
             return 512
-        if "pgn-streams" in provari_features(self.exe()):
+        features = provari_features(self.exe())
+        if "graph" in features:  # (453 MB for a 255 KB mate in 49)
+            return max(300, int(size * 2500 / 2 ** 20))
+        if "pgn-streams" in features:
             return max(300, int(size * 1500 / 2 ** 20))
         return max(300, int(size * 20000 / 2 ** 20))
 
@@ -6525,13 +6720,31 @@ class App:
         months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
         return f"Mate in {n} · {months[int(mo) - 1]} {int(d)} {h}:{mi}"
 
+    def _share_summary(self, proof):
+        """A share's saved state, as far as the lists need it (finished; requests sent), read again
+        only when its file has changed: a busy share's file runs to megabytes, and re-reading them
+        all whenever the list is drawn kept the window from answering for minutes."""
+        path = self._share_state_path(proof)
+        try:
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        cache = self.__dict__.setdefault("_summaries", {})
+        got = cache.get(path)
+        if got is None or got[0] != stamp:
+            full = load_json(path, None) or {}
+            got = (stamp, {"finished": full.get("finished"), "sent": full.get("sent")})
+            cache[path] = got
+        return got[1]
+
     def _share_status_label(self, proof):
         rec = self.shares.get(proof) or {}
         name = self._share_short_name(proof)
         if self._share_alive(proof):
             done, total = rec.get("bar", (0, 1))
             return f"{name} · {'previewing' if rec.get('preview') else f'sharing {done / max(1, total):.0%}'}"
-        st = load_json(self._share_state_path(proof), None) or {}
+        st = self._share_summary(proof)
         if st.get("finished"):
             return f"{name} · done"
         if st.get("sent"):
@@ -6657,7 +6870,7 @@ class App:
             preview = True
         rec["mode"] = mode
         self.save_settings()
-        pgn = os.path.join(CACHE_DIR, os.path.basename(proof) + ".pgn")
+        pgn, _ = self._proof_export(proof)
         rec["args"] = (preview, reach, most, poll, pgn)
         if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and os.path.getmtime(pgn) >= os.path.getmtime(proof):
             return self._share_launch(proof)
@@ -6691,7 +6904,8 @@ class App:
         os.makedirs(CACHE_DIR, exist_ok=True)
         self._forget_pgn(pgn)
         self._sharepgn_for = proof
-        if not self._run_aux([exe, "line", proof, "--pgn", pgn] + self.tb_read_args(), "sharepgn"):
+        flag = "--graph" if pgn.endswith(".graph") else "--pgn"
+        if not self._run_aux([exe, "line", proof, flag, pgn] + self.tb_read_args(), "sharepgn"):
             self._sharepgn_for = None
             self._sharepgn_wait.insert(0, proof)
             self.root.after(1000, self._share_next_pgn)
@@ -6735,7 +6949,7 @@ class App:
     def _share_offer_resume(self):
         """Offer to carry on with the shares that were running when the app closed."""
         todo = [p for p in (self.settings.get("share_resume") or []) if isinstance(p, str) and os.path.isfile(p)]
-        todo = [p for p in todo if not (load_json(self._share_state_path(p), {}) or {}).get("finished")]
+        todo = [p for p in todo if not self._share_summary(p).get("finished")]
         self.settings["share_resume"] = []
         if not todo or not (self.adb_user and self.adb_pass):
             return
