@@ -1466,6 +1466,28 @@ SHARES_DIR = os.path.join(APP_DIR, "shares")
 CAMPAIGNS_DIR = os.path.join(APP_DIR, "campaigns")
 
 
+_PIECES = {"stamp": None, "won": {}}
+
+
+def piece_proof_for(fen):
+    """Where a Solve in pieces run proved this position itself: (its proof, mate in N), or None.
+    A run's proof of a position above passes its won pieces to provari as positions declared won
+    (as AtomicDB's verdicts are), so those lines end there."""
+    try:
+        names = sorted(f for f in os.listdir(CAMPAIGNS_DIR) if f.endswith(".json"))
+        stamp = tuple((f, os.path.getmtime(os.path.join(CAMPAIGNS_DIR, f))) for f in names)
+    except OSError:
+        return None
+    if stamp != _PIECES["stamp"]:
+        won = {}
+        for f in names:
+            for k, piece in ((load_json(os.path.join(CAMPAIGNS_DIR, f), {}) or {}).get("pieces") or {}).items():
+                if piece.get("status") == "won" and piece.get("proof"):
+                    won[k] = (piece["proof"], piece.get("mate"))
+        _PIECES.update(stamp=stamp, won=won)
+    return _PIECES["won"].get(pos_key(fen))
+
+
 class PiecesCampaign:
     """Solve in pieces: for positions too big for one search on this PC.
 
@@ -4822,6 +4844,8 @@ class App:
             note = proof_note(node.comment)
             if note == "outside":
                 m = re.search(r"mate in (\d+)", node.comment)
+                if piece_proof_for(node.fen):
+                    return f"{prefix}{att} wins" + (f" in {m.group(1)}" if m else "") + " (its own piece's proof)"
                 return f"{prefix}AtomicDB win" + (f" in {m.group(1)}" if m else "")
             if getattr(node, "open", False):
                 return f"{prefix}not proven yet" + (f" (at least {node.value} moves)" if node.value else "")
@@ -4831,6 +4855,13 @@ class App:
             note = proof_note(n.comment)
             if over:
                 t.insert("end", f"✔  {over}.\n", ("good",))
+            elif note == "outside" and piece_proof_for(n.fen):
+                piece, mate = piece_proof_for(n.fen)
+                name = re.split(r"[\\/]", piece)[-1]
+                won = f" in {mate}" if mate else ""
+                t.insert("end", f"✔  The proof ends here: Solve in pieces proved this position on its own - {att} "
+                                f"wins{won} - in {name}. Open that proof "
+                                "(Proof tab) to follow its lines.\n", ("good",))
             elif note == "outside":
                 t.insert("end", "✔  The proof ends here: AtomicDB declares this position won for "
                                 f"{att}, and provari took its word for it.\n", ("good",))
@@ -5679,10 +5710,14 @@ class App:
                          proof=root.get("proof"))
 
     def _partner_share(self, proof):
-        """Work with AtomicDB, the end: share the win so that AtomicDB re-solves the position itself."""
-        if self.job.get("shared"):
+        """Work with AtomicDB, the end: share the win so that AtomicDB re-solves the position itself.
+        Each proof once. (This runs a moment after its search ends, when Solve in pieces may already
+        be searching the next piece: it used to mark that search as shared, and that piece's win then
+        went unshared.)"""
+        done = self.__dict__.setdefault("_partner_shared", set())
+        if proof in done:
             return
-        self.job["shared"] = True
+        done.add(proof)
         rec = self._rec(proof)
         try:
             reach = int(self.v_adb_reach.get())
@@ -6356,7 +6391,8 @@ class App:
             if m_outside:
                 n_out = int(m_outside.group(1))
                 detail = (detail + "\n" if detail else "") + (
-                    f"It rests on {n_out} position{'s' if n_out != 1 else ''} AtomicDB declares won - "
+                    f"It rests on {n_out} position{'s' if n_out != 1 else ''} declared won outside it "
+                    "(AtomicDB's verdicts, or Solve in pieces' own pieces) - "
                     "share it with AtomicDB so its workers can close this position.")
             m_err = re.search(r"^error: (.+)$", both, re.M)
             if proof:
