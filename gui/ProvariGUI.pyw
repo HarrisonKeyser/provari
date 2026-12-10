@@ -2853,6 +2853,23 @@ class ShareJob(threading.Thread):
                 self.tree.close()
             except Exception:
                 pass
+            self._release()
+
+    # what a share holds while it runs: the proof, its map of positions, AtomicDB's answers, its state
+    HEAVY = ("tree", "canon", "kids", "parents", "rows", "state", "solved", "split", "pending", "seen",
+             "tops", "top_keys", "light_ok", "known_deep", "samples", "to_send", "to_send_keys", "refused",
+             "resend", "lookups", "planned")
+
+    def _release(self):
+        """Let go of what the share held once it has ended (finished, stopped, failed or previewed):
+        the window keeps the ended job (for its list and for resuming), and with it, for every share
+        run since the app started, hundreds of MB each - some 4 GB after a night of shares. Its state
+        is saved on disk; resuming starts a new job that reads it back."""
+        for name in self.HEAVY:
+            if name in self.__dict__:
+                setattr(self, name, None)
+        import gc
+        gc.collect()  # (positions point back at their parents: cycles, freed only by a collection)
 
     def _kids(self, node):
         """A position's proof moves, [(uci, child)], each child the one node kept for its position.
