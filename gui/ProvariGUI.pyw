@@ -2745,7 +2745,7 @@ class ShareJob(threading.Thread):
         self.q, self.client = out_q, client
         self.proof_path, self.pgn_path = proof_path, pgn_path
         self.reach, self.max_waiting, self.poll, self.dry_run = reach, max_waiting, poll, dry_run
-        self.mode = mode if mode in ("top", "bottom") else "top"
+        self.mode = mode if mode in ("top", "bottom", "shorten") else "top"
         self.grace = max(30.0, poll * 0.75)  # after an analysis lands, time for AtomicDB to back it up
         self.min_age = 30.0                  # a request younger than this may not show in the queue yet
         self.samples = []
@@ -2810,7 +2810,13 @@ class ShareJob(threading.Thread):
             self.win = "WHITE_WIN" if self.att else "BLACK_WIN"
             self.loss = "BLACK_WIN" if self.att else "WHITE_WIN"
             self.emit(phase="planning")
-            self._plan()
+            if self.mode == "shorten":  # (no plan: it follows the proof only where AtomicDB's mate is longer)
+                self.tops, self.planned, self.total, self.levels = [], set(), 1, 0
+                for k in ("asked_again", "stuck", "idle", "below_ok"):  # each start is a fresh try
+                    self.state.pop(k, None)
+                self.state["finished"] = False
+            else:
+                self._plan()
             self._rescore(self.total)  # nothing known solved yet: a first claim, until a round shows more
             if self.dry_run:
                 # A preview doesn't go through every position of a big proof one lookup at a time (that
@@ -3002,6 +3008,8 @@ class ShareJob(threading.Thread):
         self.state["score"] = round(self.score, 3)
 
     def _progress(self):
+        if self.mode == "shorten":
+            return self._progress_shorten()
         # positions still needed: the planned ones reachable from the start without passing a solved one
         left, stack, seen = 0, list(self.tops), {pos_key(t.fen) for t in self.tops}
         while stack:
@@ -3033,6 +3041,8 @@ class ShareJob(threading.Thread):
                 "asked": sum(1 for r in req.values() if not r.get("done_t"))}
 
     def _round(self):
+        if self.mode == "shorten":
+            return self._round_shorten()
         self.state["rounds"] += 1
         self.emit(phase="checking")
         self.pending = {} if self.dry_run or not self.client.username else self.client.my_queue()
@@ -3089,6 +3099,179 @@ class ShareJob(threading.Thread):
                 self.log(f"Queued {sent} position{'s' if sent != 1 else ''}{why}")
             else:
                 self.log(f"Waiting for AtomicDB's workers to catch up before sending more{why}")
+
+    # ---- making AtomicDB's mate shorter (mode "shorten")
+    #
+    # For a position AtomicDB has solved already, with a longer mate than a proof Provari found (Make
+    # shorter for AtomicDB). A normal share is done once AtomicDB has solved the position, whatever
+    # its mate count; this one is done once AtomicDB's count is no longer than the proof's. AtomicDB's
+    # count is its own (a negamax over its analyses), so the share can't set it: it has AtomicDB
+    # analyse the proof's line where AtomicDB's count is longer, from the top down while AtomicDB
+    # finds as short a win itself, and from the bottom up where it doesn't, asking a position again
+    # once everything below it is as short as the proof, so the shorter mate backs up. When nothing
+    # more changes, it says how far AtomicDB came.
+
+    SHORT_TRIES = 2   # times a position is asked for again once all below it is as short as the proof
+    SHORT_IDLE = 3    # rounds with nothing waiting and nothing to send before it reports where it stands
+
+    def _short_row(self, node):
+        """AtomicDB's row for a position, looked up once a round (counts change as analyses back up)."""
+        k, rnd = pos_key(node.fen), self.state["rounds"]
+        cached = self.rows.get(k)
+        if cached is None or cached[1] != rnd:
+            self.lookups += 1
+            cached = (self.client.query(node.fen), rnd)
+            self.rows[k] = cached
+        return cached[0]
+
+    def _adb_count(self, fen, row):
+        """AtomicDB's mate count for the attacker here (the attacker's moves to come, as provari counts
+        them), or None: not won for the attacker, or no count."""
+        if row is None:
+            return None
+        k = pos_key(fen)
+        for vk, _, winner, count in adb_findings(fen, row, None)[0]:
+            if vk == k:
+                return count if winner == ("white" if self.att else "black") else None
+        return None
+
+    def _ask(self, node, k, value):
+        """Ask AtomicDB to analyse a position: once, then again (up to SHORT_TRIES) when it's still
+        longer than the proof though everything the proof plays below it is as short."""
+        req = self.state["requested"].get(k)
+        if req is None:
+            self._schedule(node, "shorten", value=value)
+            return
+        if not req.get("done_t") or k in self.pending or time.time() - req["done_t"] < self.grace:
+            return  # waiting for it, or for its result to back up
+        tries = self.state.setdefault("asked_again", {})
+        if tries.get(k, 0) >= self.SHORT_TRIES:
+            self.state.setdefault("stuck", {})[k] = node.fen
+            return
+        tries[k] = tries.get(k, 0) + 1
+        self._schedule(node, "shorten", value=value, again=True)
+
+    def _short_visit(self, n):
+        """The proof's attacker-to-move position n: "good" once AtomicDB's mate count here is no longer
+        than the proof's, else "bad" - with what would help queued."""
+        k = pos_key(n.fen)
+        if k in self.solved:
+            return "good"
+        if k in self.seen:
+            return self.seen[k]
+        self.seen[k] = "bad"  # (until shown otherwise: a line back here is no help)
+        v = n.value
+        a = self._adb_count(n.fen, self._short_row(n))
+        if a is not None and a <= v:
+            self.solved.add(k)
+            self.seen[k] = "good"
+            return "good"
+        self.bad_now += 1
+        kids = self._kids(n)
+        if not kids:  # where the proof ends: a tablebase win, or AtomicDB's own verdict
+            if proof_note(n.comment) == "outside":
+                self.solved.add(k)  # (its count is AtomicDB's own: nothing to make shorter here)
+                self.seen[k] = "good"
+                return "good"
+            self._ask(n, k, v)
+            return "bad"
+        _, d = kids[0]
+        dk = pos_key(d.fen)
+        if chess.variant.AtomicBoard(d.fen).is_game_over():  # the proof's move wins at once
+            self._ask(n, k, v)
+            return "bad"
+        da = self._adb_count(d.fen, self._short_row(d))
+        if da is not None and da <= d.value:
+            self._ask(n, k, v)  # after the proof's move it's as short: this position has to take it up
+            return "bad"
+        req = self.state["requested"].get(dk)
+        if req is None:
+            self._ask(d, dk, d.value)  # first, AtomicDB may find as short a win there itself
+            return "bad"
+        if not req.get("done_t") or dk in self.pending:
+            return "bad"  # waiting for it
+        # analysed, and still longer than the proof: follow the proof's defences down
+        results = [self._short_visit(y) for _, y in self._kids(d)]
+        if all(r == "good" for r in results):
+            # Everything below is as short as the proof (AtomicDB's row there may not list every
+            # reply, so its own count can't show it). Have AtomicDB look again there - if it last
+            # looked before all of this was so - and then here, so the shorter mate backs up.
+            since = self.state.setdefault("below_ok", {}).setdefault(dk, time.time())
+            req, mine = self.state["requested"].get(dk), self.state["requested"].get(k)
+            if req["t"] < since:
+                self._ask(d, dk, d.value)
+            elif self._answered(dk) and (mine is None or mine["t"] < req["done_t"]):
+                self._ask(n, k, v)
+        else:
+            self.state.setdefault("below_ok", {}).pop(dk, None)
+        return "bad"
+
+    def _answered(self, k):
+        """Whether a request for this position has been analysed, with time for it to back up."""
+        req = self.state["requested"].get(k)
+        return bool(req and req.get("done_t") and k not in self.pending
+                    and time.time() - req["done_t"] >= self.grace)
+
+    def _round_shorten(self):
+        self.state["rounds"] += 1
+        self.emit(phase="checking")
+        self.pending = self.client.my_queue() if self.client.username else {}
+        now = time.time()
+        for k, r in self.state["requested"].items():
+            if not r.get("done_t") and k not in self.pending and now - r["t"] > self.min_age:
+                r["done_t"] = now
+        self.dirty_next, self.to_send, self.deferred, self.splits_now = set(), [], 0, 0
+        self.deferred_parents, self.absent, self.to_send_keys = set(), set(), set()
+        self.known_deep, self.seen, self.bad_now = 0, {}, 0
+        root = self.tree.root
+        self.root_status = self._short_visit(root)
+        rk = pos_key(root.fen)
+        a = self._adb_count(root.fen, (self.rows.get(rk) or (None,))[0])
+        ours = root.value
+        before = self.state.get("adb_mate")
+        self.state["adb_mate"], self.state["proof_mate"] = a, ours
+        if a != before and before is not None:
+            self.log(f"AtomicDB's mate here: {before} -> {a if a is not None else 'none'} "
+                     f"(Provari's proof: mate in {ours}).")
+        if self.root_status == "good":
+            self.state["finished"] = True
+            self.log(f"Done: AtomicDB now shows mate in {a} here, as short as Provari's proof (mate in {ours}).")
+            return
+        waiting = sum(1 for r in self.state["requested"].values() if not r.get("done_t"))
+        if not self.to_send and not waiting:
+            self.state["idle"] = self.state.get("idle", 0) + 1
+            if self.state["idle"] >= self.SHORT_IDLE:
+                self.state["finished"] = True
+                stuck = self.state.get("stuck") or {}
+                where = (f" It hasn't taken up the shorter line at {len(stuck)} position"
+                         f"{'s' if len(stuck) != 1 else ''}, though everything Provari plays below "
+                         f"{'them' if len(stuck) != 1 else 'it'} is as short - for example {next(iter(stuck.values()))}."
+                         if stuck else "")
+                self.log(f"Stopped making it shorter: AtomicDB still shows mate in "
+                         f"{a if a is not None else '(no count)'} here; Provari's proof is mate in {ours}.{where}")
+                return
+        else:
+            self.state["idle"] = 0
+        if self.dry_run:
+            return
+        mine = sum(1 for k in self.pending if k in self.state["requested"])
+        cap = getattr(self.client, "queue_cap", 10000) or 10000
+        self.room = min(self.max_waiting - mine, cap - len(self.pending))
+        self.to_send.sort(key=lambda x: x[2])
+        sent, _ = self._send()
+        if sent:
+            self.log(f"Queued {sent} position{'s' if sent != 1 else ''} where AtomicDB's mate is still "
+                     f"longer than the proof's (AtomicDB: {a if a is not None else 'no count'}, proof: {ours}).")
+
+    def _progress_shorten(self):
+        good, bad = len(self.solved), getattr(self, "bad_now", 0)
+        self._rescore(bad)
+        req = self.state["requested"]
+        return {"done": good, "total": max(1, good + bad), "sent": self.state["sent"],
+                "waiting": sum(1 for k in self.pending if k in req), "eta": None, "mode": self.mode,
+                "deferred": 0, "conflicts": 0, "root": self.root_status, "queries": self.client.calls,
+                "asked": sum(1 for r in req.values() if not r.get("done_t")),
+                "adb_mate": self.state.get("adb_mate"), "proof_mate": self.state.get("proof_mate")}
 
     def _send(self):
         """Send what's ready (self.to_send, best first), while this share has room and the pace allows.
@@ -3530,6 +3713,7 @@ class App:
         self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
         self.v_adb_partner = tk.BooleanVar(value=bool(s.get("adb_partner", False)))
+        self.v_adb_shorter = tk.BooleanVar(value=bool(s.get("adb_shorter", False)))
         self.v_adb_pace = tk.BooleanVar(value=bool(s.get("adb_pace", True)))
         self.v_pieces = tk.BooleanVar(value=bool(s.get("pieces", False)))
         self.v_piece_minutes = tk.StringVar(value=str(s.get("piece_minutes", 20)))
@@ -3974,6 +4158,18 @@ class App:
                          "Best with no time limit. Needs your AtomicDB account (AtomicDB tab) and the provari\n"
                          "that comes with this app. At most 1,000 requests wait at a time (AtomicDB tab, Options).")
         solve.grid(row=1, column=2, sticky="w", pady=(8, 0), padx=(0, 16))
+        shorter = ttk.Checkbutton(opts, text="Make shorter for AtomicDB", variable=self.v_adb_shorter,
+                                  style="Switch.TCheckbutton")
+        shorter.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        Tooltip(shorter, "For a position AtomicDB has already solved, to find it a shorter mate.\n"
+                         "Prove then asks AtomicDB for its mate count here and searches only for wins at least one\n"
+                         "move shorter, with AtomicDB as a partner (Work with AtomicDB: its solved positions help).\n"
+                         "Each shorter win is saved, and the search goes on for shorter still until you press Stop\n"
+                         "(or provari proves none exists).\n\n"
+                         "Then the shortest proof is shared so that AtomicDB takes up its shorter mate: wherever\n"
+                         "AtomicDB's own count is longer along the proof's line, those positions go to its workers,\n"
+                         "until AtomicDB shows the proof's mate (or stops coming closer - the AtomicDB tab says how\n"
+                         "far it came). No time limit; Solve in pieces is not used. Needs your AtomicDB account.")
         pieces = ttk.Checkbutton(opts, text="Solve in pieces", variable=self.v_pieces,
                                  style="Switch.TCheckbutton")
         pieces.grid(row=2, column=0, sticky="w", pady=(8, 0))
@@ -5424,6 +5620,9 @@ class App:
         except ValueError as e:
             messagebox.showwarning(APP_NAME, str(e))
             return
+        shorter = bool(self.v_adb_shorter.get())  # Make shorter for AtomicDB: no time limit, shorter and shorter
+        if shorter:
+            unlimited, seconds = True, UNLIMITED_SECONDS
         if unlimited and not memory:
             # Without --memory provari sizes memory from the budget, which would be enormous.
             memory = self.sys.recommend(None)[1]
@@ -5432,20 +5631,26 @@ class App:
         who = {"Side to move": "White" if board_turn == "w" else "Black"}.get(att, att)
         self.job = {"exe": exe, "fen": fen, "seconds": seconds, "threads": threads, "memory": memory,
                     "attacker": att, "who": who, "unlimited": unlimited, "tb": self.tb_args(),
-                    "shorten": self.v_shorten.get(), "max_moves": most}
+                    "shorten": self.v_shorten.get() or shorter, "max_moves": most, "shorter": shorter}
         # With no time limit, "shorter wins" chains searches: each win is saved, then the next search
         # looks only for wins at least one move shorter, until none exists or you press Stop.
         self.chain = {"best": None, "proof": None, "line": "", "start": time.time()} \
-            if (unlimited and self.v_shorten.get()) else None
+            if (unlimited and (self.v_shorten.get() or shorter)) else None
         self.save_settings()
         self.nb.select(0)
         self.write_log("")
-        if self.v_pieces.get():
+        if self.v_pieces.get() and not shorter:
             return self._campaign_start(fen, most)
-        self.write_log(f"Proving  {fen}", "head")
+        self.write_log(f"Making a shorter mate for AtomicDB:  {fen}" if shorter else f"Proving  {fen}", "head")
         feats = provari_features(exe)
+        if shorter and "--outside" not in feats:
+            self.write_log("Make shorter for AtomicDB needs the provari that comes with Provari Solver (it takes "
+                           "AtomicDB's verdicts); this one doesn't.", "err")
+            self.set_banner("Make shorter for AtomicDB needs the provari that comes with this app.", "warn")
+            self.chain = None
+            return
         self.job["partial"] = self._partial_mode() != "never" and "--partial" in feats
-        self.job["partner"] = self.v_adb_partner.get() and "--outside" in feats
+        self.job["partner"] = (self.v_adb_partner.get() or shorter) and "--outside" in feats
         if self.v_adb_partner.get() and "--outside" not in feats:
             self.write_log("Work with AtomicDB needs the provari that comes with Provari Solver; this one "
                            "can't take AtomicDB's verdicts - searching without it.", "err")
@@ -5558,6 +5763,33 @@ class App:
                                f"{most} moves.", "good")
             else:
                 self.write_log("AtomicDB knows no win here yet, so there is no ceiling.", "cmd")
+        if self.job.get("shorter"):
+            c, st = res["ceiling"], (row or {}).get("status")
+            if st != ("WHITE_WIN" if who == "White" else "BLACK_WIN") or not c:
+                why = ("AtomicDB hasn't solved this position yet" if st not in ("WHITE_WIN", "BLACK_WIN")
+                       else "AtomicDB declares it won for the other side" if c or st else "")
+                if not why:
+                    why = "AtomicDB gives no mate count for it"
+                self.write_log(f"Make shorter for AtomicDB: {why} - there is no mate to beat. Use Prove "
+                               "(with Work with AtomicDB) instead.", "err")
+                self.set_banner(f"Nothing to make shorter: {why}.", "warn")
+                self.set_status("Ready")
+                self.chain = None
+                self._queue_done("Nothing to make shorter", stopped=True)
+                return
+            if c <= 1:
+                self.write_log("AtomicDB already shows mate in 1: it can't get shorter.", "good")
+                self.set_banner("AtomicDB already shows mate in 1 - it can't get any shorter.", "win")
+                self.set_status("Ready")
+                self.chain = None
+                self._queue_done("Already mate in 1", stopped=True)
+                return
+            most = c - 1 if most is None else min(most, c - 1)
+            if self.chain is not None:
+                self.chain["adb"] = c
+            self.write_log(f"AtomicDB's fastest win here: mate in {c}. Searching for a win in {most} moves or "
+                           "fewer, with AtomicDB's solved positions to help; each shorter win is saved, until "
+                           "you press Stop.", "good")
         if solve:
             self.write_log(f"AtomicDB: looked up {res['lookups']:,} positions near this one; "
                            f"{len(res['found']):,} are declared won, and provari takes them as settled. "
@@ -6520,6 +6752,9 @@ class App:
             return True
         if c["best"] is None:
             self.chain = None
+            if self.job.get("shorter") and c.get("adb"):
+                self.write_log(f"Make shorter for AtomicDB: no win shorter than AtomicDB's mate in {c['adb']} "
+                               "found" + (" before you stopped." if stopped else "."), "warn")
             return False  # no win found at all: report it the normal way
         n = c["best"]
         if stopped:
@@ -6543,7 +6778,24 @@ class App:
         self._add_history(f"{c['head']}  -  {result}", c.get("proof"))
         self.set_status("Ready")
         self._queue_done(f"{c['head']}  -  {result}", proof=c.get("proof"))
+        if self.job.get("shorter") and c.get("proof"):
+            self.root.after(500, lambda p=c["proof"], a=c.get("adb"), n=c.get("best"): self._share_shorter(p, a, n))
         return True
+
+    def _share_shorter(self, proof, adb=None, ours=None):
+        """Make shorter for AtomicDB, the end: share the shortest proof so that AtomicDB's own mate
+        count comes down to the proof's (a share in mode 'shorten': see ShareJob)."""
+        rec = self._rec(proof)
+        rec["mode"] = "shorten"
+        if not (self.adb_user and self.adb_pass):
+            self.write_log("Sign in to AtomicDB (AtomicDB tab), then press Start sharing to bring AtomicDB's "
+                           "mate down.", "err")
+            self._share_select(proof)
+            return
+        self.write_log(f"Sharing the shortest proof (mate in {ours}) so that AtomicDB takes up the shorter mate"
+                       + (f" (it shows mate in {adb})" if adb else "") + " - AtomicDB tab.", "good")
+        self._share_select(proof)
+        self.share_start(preview=False, proof=proof)
 
     def _finish_check(self, rc, both, stopped):
         if stopped:
@@ -6618,6 +6870,7 @@ class App:
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
+             "adb_shorter": self.v_adb_shorter.get(),
              "adb_pace": self.v_adb_pace.get(), "pieces": self.v_pieces.get(),
              "adb_first": "shares" if self.v_adb_first.get() == self.FIRST_LABELS[1] else "search",
              "piece_minutes": self.v_piece_minutes.get(),
@@ -6954,7 +7207,9 @@ class App:
             mode = st["mode"]  # a share that has already sent requests carries on the way it started
             self._share_log(f"Carrying on {'top-down' if mode == 'top' else 'bottom-up'}, the way this share started.",
                             proof)
-        if not preview and rec["confirmed"] != (mode, reach):
+        if st.get("mode") == "shorten" or rec.get("mode") == "shorten":
+            mode, preview = "shorten", False  # making AtomicDB's mate shorter (Make shorter for AtomicDB)
+        if not preview and mode != "shorten" and rec["confirmed"] != (mode, reach):
             # show what it would take, and ask, before anything is sent
             rec["start_after"] = True
             preview = True
@@ -7030,7 +7285,8 @@ class App:
         rec["preview"] = preview
         rec["job"].start()
         self._share_awake()
-        how = "top-down" if rec["mode"] == "top" else f"bottom-up from mate in {reach}"
+        how = {"top": "top-down", "shorten": "to make AtomicDB's mate as short as the proof's"}.get(
+            rec["mode"], f"bottom-up from mate in {reach}")
         self._share_log(f"Previewing {os.path.basename(proof)}." if preview
                         else f"Sharing {os.path.basename(proof)} {how}.", proof)
         self._share_refresh_list()
