@@ -1944,9 +1944,11 @@ class RequestPace:
     every STEP seconds. Every requester (each share, and Work with AtomicDB) asks `take` before
     sending, in its own order of priority, so what waits is what matters least.
 
-    Priorities: Work with AtomicDB's requests (priority 1) help the search running now, so they go
-    while their own work in the queue is under TARGET, whatever else is waiting. Shares' requests
-    (priority 0) go only while everything waiting is under TARGET: they give way to the search."""
+    Priorities: whichever comes first (`search_first`, the user's 'Prioritize requests for' setting)
+    sends at priority 1: its requests go while its own work in the queue is under TARGET, whatever
+    else is waiting. The other sends at priority 0: its requests go only while everything waiting
+    is under TARGET, so it gives way. By default Work with AtomicDB's requests come first (they help
+    the search running now); set to shares, finishing proofs already found comes first."""
     POLL = 15.0             # seconds between looks at the queue
     TARGET = 300.0          # seconds of the workers' work to keep queued
     WINDOW = 900.0          # seconds of finished requests the workers' speed is measured over
@@ -2001,6 +2003,12 @@ class RequestPace:
         if budget:
             c = min(c, budget)
         return c
+
+    search_first = True  # Work with AtomicDB before shares (else shares first): see the class
+
+    def level(self, kind):
+        """The priority a requester of this kind ("search": Work with AtomicDB; "share") sends at."""
+        return 1 if (kind == "search") == self.search_first else 0
 
     def _backlog(self, now, priority=0):
         """Nodes of work, and requests, waiting in the queue: what my-queue showed, and what has been
@@ -2656,7 +2664,7 @@ class AtomicDBPartner:
             pace = REQUEST_PACE
             for i, f in enumerate(reversed(batch)):
                 k = pos_key(f)
-                if pace is not None and not pace.take(k, priority=1):  # the search comes first
+                if pace is not None and not pace.take(k, priority=pace.level("search")):
                     with self.lock:  # the workers are busy enough: these wait, newest still first
                         self.todo.extend(list(reversed(batch))[i:][::-1])
                     self.paced = True
@@ -3093,7 +3101,8 @@ class ShareJob(threading.Thread):
                     or key in self.solved:
                 self.to_send.pop(0)
                 continue
-            if pace is not None and not pace.take(key, value, who=id(self), score=self.score):
+            if pace is not None and not pace.take(key, value, priority=pace.level("share"),
+                                                  who=id(self), score=self.score):
                 paced = True  # the workers are busy enough: the rest wait
                 break
             self.to_send.pop(0)
@@ -3430,6 +3439,8 @@ def outcome_text(b):
 
 
 class App:
+    FIRST_LABELS = ("Proving current position", "Sharing completed proofs")
+
     def __init__(self, root):
         global UI_FONT
         self.root = root
@@ -3526,6 +3537,10 @@ class App:
         REQUEST_PACE = RequestPace(self._adb_client)
         REQUEST_PACE.enabled = self.v_adb_pace.get()
         self.v_adb_pace.trace_add("write", lambda *_: setattr(REQUEST_PACE, "enabled", bool(self.v_adb_pace.get())))
+        self.v_adb_first = tk.StringVar(value=self.FIRST_LABELS[s.get("adb_first") == "shares"])
+        REQUEST_PACE.search_first = s.get("adb_first") != "shares"
+        self.v_adb_first.trace_add("write", lambda *_: setattr(
+            REQUEST_PACE, "search_first", self.v_adb_first.get() != self.FIRST_LABELS[1]))
         self.v_adb_partner_max = tk.StringVar(value=str(s.get("adb_partner_max", 1000)))
         self.partner = None
         # lookups before a search starts (more follow during it); 2000 was the old default
@@ -4371,6 +4386,20 @@ class App:
                     "workers moments, hard ones the whole 128M, and the pace allows for both.\n"
                     "Shares and Work with AtomicDB each send their most useful positions first.\n"
                     "Off: requests go as fast as 'Most waiting at once' allows.")
+        pr = ttk.Frame(opts)
+        pr.grid(row=4, column=0, sticky="w", pady=(6, 0))
+        lab = ttk.Label(pr, text="Prioritize requests for")
+        lab.pack(side="left", padx=(0, 4))
+        cbx = ttk.Combobox(pr, textvariable=self.v_adb_first, values=list(self.FIRST_LABELS),
+                           state="readonly", width=26)
+        cbx.pack(side="left")
+        tip = ("When the search running now (Work with AtomicDB) and shares both have requests and AtomicDB\n"
+               "has room for only some, which goes first - for room in your queue, and for lookups.\n"
+               "Proving current position: the search's requests first (the default); shares send what's left.\n"
+               "Sharing completed proofs: shares first, so proofs already found reach AtomicDB sooner;\n"
+               "the search gets what's left, and may wait longer for AtomicDB's help.")
+        Tooltip(lab, tip)
+        Tooltip(cbx, tip)
         box, self.share_log = self._text_box(tab_a, 3)
         box.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
 
@@ -4667,6 +4696,13 @@ class App:
         self.write_log("")
         self.write_log(f"Opening {os.path.basename(path)} for exploring", "head")
         self._run_aux([exe, "line", path, flag, pgn] + self.tb_read_args(), "pgnload")
+
+    def _search_client(self):
+        """An AtomicDB client for the search running now (its lookups, and Work with AtomicDB's
+        requests): its calls go before every share's, or, with shares prioritized, after them all."""
+        client = self._adb_client()
+        client.rank = lambda: AtomicDBClient.TOP if REQUEST_PACE is None or REQUEST_PACE.search_first else -1.0
+        return client
 
     def _proof_export(self, proof):
         """Where a proof's export for exploring and sharing goes, and provari's option for it: its
@@ -5882,14 +5918,14 @@ class App:
         if started and j.get("live"):
             if self.live:
                 self.live.stop()
-            self.live = LiveLookups(self._adb_client(), j["fen"], j["looked"], j["found"])
+            self.live = LiveLookups(self._search_client(), j["fen"], j["looked"], j["found"])
             self._live_noted = (time.time(), 0)
             if j.get("partner"):
                 try:
                     most_waiting = max(1, int(self.v_adb_partner_max.get()))
                 except ValueError:
                     most_waiting = 1000
-                self.partner = AtomicDBPartner(self._adb_client(), self.live, j["fen"], most_waiting,
+                self.partner = AtomicDBPartner(self._search_client(), self.live, j["fen"], most_waiting,
                                                attacker_white=j["who"] == "White")
                 self._partner_noted = (time.time(), 0, 0)
         return started
@@ -6583,6 +6619,7 @@ class App:
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
              "adb_pace": self.v_adb_pace.get(), "pieces": self.v_pieces.get(),
+             "adb_first": "shares" if self.v_adb_first.get() == self.FIRST_LABELS[1] else "search",
              "piece_minutes": self.v_piece_minutes.get(),
              "partial_mode": self._partial_mode(), "bundled_provari": self.settings.get("bundled_provari", ""),
              "adb_user": self.settings.get("adb_user", ""), "share_proof": self.share_proof or "",
