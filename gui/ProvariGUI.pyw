@@ -2184,6 +2184,7 @@ class RequestPace:
 
 
 REQUEST_PACE = None   # the app's RequestPace, shared by every share and Work with AtomicDB
+SHOW_MAKE_SHORTER = False  # "Make shorter for AtomicDB" (Prove settings, ShareJob mode "shorten"): kept, hidden
 
 
 # Windows Credential Manager, so "remember me" never writes the password to a plain file.
@@ -3713,7 +3714,8 @@ class App:
         self.v_adb_ceiling = tk.BooleanVar(value=bool(s.get("adb_ceiling", False)))
         self.v_adb_solve = tk.BooleanVar(value=bool(s.get("adb_solve", False)))
         self.v_adb_partner = tk.BooleanVar(value=bool(s.get("adb_partner", False)))
-        self.v_adb_shorter = tk.BooleanVar(value=bool(s.get("adb_shorter", False)))
+        # Make shorter for AtomicDB: hidden for now (SHOW_MAKE_SHORTER), and always off while it is
+        self.v_adb_shorter = tk.BooleanVar(value=SHOW_MAKE_SHORTER and bool(s.get("adb_shorter", False)))
         self.v_adb_pace = tk.BooleanVar(value=bool(s.get("adb_pace", True)))
         self.v_pieces = tk.BooleanVar(value=bool(s.get("pieces", False)))
         self.v_piece_minutes = tk.StringVar(value=str(s.get("piece_minutes", 20)))
@@ -4160,7 +4162,8 @@ class App:
         solve.grid(row=1, column=2, sticky="w", pady=(8, 0), padx=(0, 16))
         shorter = ttk.Checkbutton(opts, text="Make shorter for AtomicDB", variable=self.v_adb_shorter,
                                   style="Switch.TCheckbutton")
-        shorter.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        if SHOW_MAKE_SHORTER:
+            shorter.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         Tooltip(shorter, "For a position AtomicDB has already solved, to find it a shorter mate.\n"
                          "Prove then asks AtomicDB for its mate count here and searches only for wins at least one\n"
                          "move shorter, with AtomicDB as a partner (Work with AtomicDB: its solved positions help).\n"
@@ -6870,7 +6873,6 @@ class App:
              "adb_mode": self.v_adb_mode.get(), "adb_ceiling": self.v_adb_ceiling.get(),
              "adb_solve": self.v_adb_solve.get(), "adb_lookups": self.v_adb_lookups.get(),
              "adb_partner": self.v_adb_partner.get(), "adb_partner_max": self.v_adb_partner_max.get(),
-             "adb_shorter": self.v_adb_shorter.get(),
              "adb_pace": self.v_adb_pace.get(), "pieces": self.v_pieces.get(),
              "adb_first": "shares" if self.v_adb_first.get() == self.FIRST_LABELS[1] else "search",
              "piece_minutes": self.v_piece_minutes.get(),
