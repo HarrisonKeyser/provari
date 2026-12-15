@@ -2187,10 +2187,33 @@ REQUEST_PACE = None   # the app's RequestPace, shared by every share and Work wi
 SHOW_MAKE_SHORTER = False  # "Make shorter for AtomicDB" (Prove settings, ShareJob mode "shorten"): kept, hidden
 
 
-# Windows Credential Manager, so "remember me" never writes the password to a plain file.
+# Windows Credential Manager - or on Linux the desktop's keyring, through libsecret's secret-tool
+# (GNOME Keyring, KWallet) - so "remember me" never writes the password to a plain file.
+KEYRING = ("service", "provari-gui", "kind", "atomicdb")
+
+
+def keyring_tool():
+    """secret-tool, where the password can be kept in the desktop's keyring (Linux), or None."""
+    import shutil
+    return None if IS_WIN else shutil.which("secret-tool")
+
+
+def can_remember():
+    return IS_WIN or keyring_tool() is not None
+
+
 def cred_save(username, password):
     if not IS_WIN:
-        return False
+        tool = keyring_tool()
+        if not tool:
+            return False
+        try:
+            cred_delete()
+            r = subprocess.run([tool, "store", "--label=Provari Solver: AtomicDB", *KEYRING, "account", username],
+                               input=password, text=True, capture_output=True, timeout=30)
+            return r.returncode == 0
+        except Exception:
+            return False
     try:
         import ctypes
         from ctypes import wintypes
@@ -2218,7 +2241,21 @@ def cred_save(username, password):
 
 def cred_load():
     if not IS_WIN:
-        return None
+        tool = keyring_tool()
+        if not tool:
+            return None
+        try:
+            r = subprocess.run([tool, "search", "--unlock", *KEYRING], text=True, capture_output=True, timeout=30)
+            user = pw = None
+            for line in (r.stdout + "\n" + r.stderr).splitlines():
+                k, _, v = line.partition(" = ")
+                if k.strip() == "attribute.account":
+                    user = v
+                elif k.strip() == "secret":
+                    pw = v
+            return (user, pw) if user is not None and pw is not None else None
+        except Exception:
+            return None
     try:
         import ctypes
         from ctypes import wintypes
@@ -2245,6 +2282,11 @@ def cred_load():
 
 
 def cred_delete():
+    if not IS_WIN and keyring_tool():
+        try:
+            subprocess.run([keyring_tool(), "clear", *KEYRING], capture_output=True, timeout=30)
+        except Exception:
+            pass
     if IS_WIN:
         try:
             import ctypes
@@ -7451,18 +7493,21 @@ class App:
         ttk.Label(f, text="Use your AtomicDB (OpenBench) username and password.\n"
                           "They are sent only to AtomicDB, with each request.",
                   style="Stat.TLabel", justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
-        u, pw, rem = tk.StringVar(value=self.settings.get("adb_user", "")), tk.StringVar(), tk.BooleanVar(value=IS_WIN)
+        u, pw, rem = tk.StringVar(value=self.settings.get("adb_user", "")), tk.StringVar(), tk.BooleanVar(value=can_remember())
         ttk.Label(f, text="Username").grid(row=2, column=0, sticky="w")
         eu = ttk.Entry(f, textvariable=u, width=28)
         eu.grid(row=2, column=1, sticky="ew", pady=2)
         ttk.Label(f, text="Password").grid(row=3, column=0, sticky="w")
         ep = ttk.Entry(f, textvariable=pw, show="•", width=28)
         ep.grid(row=3, column=1, sticky="ew", pady=2)
-        cb = ttk.Checkbutton(f, text="Remember me (stored in Windows Credential Manager)", variable=rem)
+        where = "Windows Credential Manager" if IS_WIN else "your desktop's keyring"
+        cb = ttk.Checkbutton(f, text=f"Remember me (stored in {where})", variable=rem)
         cb.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        if not IS_WIN:
+        if not can_remember():
             cb.state(["disabled"])
             rem.set(False)
+            Tooltip(cb, "Needs secret-tool (package libsecret-tools, or libsecret) and a keyring such as GNOME\n"
+                        "Keyring or KWallet, so the password is never kept in a plain file.")
         msg = tk.StringVar()
         ttk.Label(f, textvariable=msg, style="Stat.TLabel", wraplength=320).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         bf = ttk.Frame(f)
