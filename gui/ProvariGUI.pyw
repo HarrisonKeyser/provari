@@ -3622,6 +3622,339 @@ def outcome_text(b):
     return f"{w} wins"
 
 
+class FillJob(threading.Thread):
+    """Fill in mate counts: get AtomicDB to show a mate count ("M12") where it shows only "win".
+
+    AtomicDB closes a line as won when it reaches a position with few enough pieces for its
+    tablebases (PIECES), and those know who wins but not how many moves it takes, so the counts
+    stop there. This job:
+      1. follows AtomicDB's count-less wins from the position down to those tablebase positions
+         (on the attacker's turn its count-less winning moves; on the defender's, every reply),
+      2. has provari prove each of them locally, without tablebases (so all the way to the king
+         exploding), looking for shorter and shorter wins (SECONDS each) for best play both ways,
+      3. works out every line's mate count from there up, and keeps, wherever the attacker has
+         several count-less wins, only the fastest,
+      4. asks AtomicDB to analyse every position of the trees that gives - the attacker's move and
+         every defence, down to the end, including defences after which the attacker wins at once
+         - closest to mate first, skipping those AtomicDB already has a count for, after the
+         user has confirmed how many,
+      5. and once they are analysed, looks up the position again to see whether its count shows."""
+
+    PIECES = 5           # AtomicDB closes positions of this many pieces or fewer by tablebase
+    EXPLORE_MAX = 20000  # positions of AtomicDB's to look at, at most
+    SECONDS = 10         # provari's time per ending to find its fastest mate
+    POLL = 10            # seconds between looks at the queue while requests are out
+
+    def __init__(self, out_q, client, exe, fen, memory_mb=512, max_waiting=1000, pace=None):
+        super().__init__(daemon=True)
+        self.out_q, self.client, self.exe, self.fen = out_q, client, exe, fen
+        self.memory_mb, self.max_waiting, self.pace = memory_mb, max_waiting, pace
+        self.stop_ev, self.answered = threading.Event(), threading.Event()
+        self.answer = False
+        self.rows, self.nodes, self.tb = {}, {}, []
+        self.att = None
+
+    # -- talking to the window
+    def emit(self, **kw):
+        self.out_q.put(kw)
+
+    def log(self, text, tag=None):
+        self.emit(log=text, tag=tag)
+
+    def stop(self):
+        self.stop_ev.set()
+        self.answered.set()
+
+    @property
+    def stopped(self):
+        return self.stop_ev.is_set()
+
+    # -- AtomicDB
+    def _row(self, fen):
+        k = pos_key(fen)
+        if k not in self.rows:
+            self.rows[k] = self.client.query(fen)
+        return self.rows[k]
+
+    def _status(self, fen, row):
+        """(won for the attacker, AtomicDB's mate count or None) for a position."""
+        if row is None:
+            return False, None
+        k = pos_key(fen)
+        side = "white" if self.att else "black"
+        for vk, _, winner, count in adb_findings(fen, row, None)[0]:
+            if vk == k:
+                return winner == side, (count if winner == side else None)
+        return False, None
+
+    # -- 1. AtomicDB's count-less lines, down to the tablebase positions
+    def _explore(self, root_fen):
+        stack = [root_fen]
+        while stack and not self.stopped:
+            fen = stack.pop()
+            k = pos_key(fen)
+            if k in self.nodes:
+                continue
+            if len(self.nodes) >= self.EXPLORE_MAX:
+                raise RuntimeError(f"more than {self.EXPLORE_MAX:,} of AtomicDB's positions under it: too big to fill in")
+            b = chess.variant.AtomicBoard(fen)
+            node = {"fen": fen, "attacker": b.turn == self.att, "kids": [], "count": None, "tb": False,
+                    "end": None, "unknown": False}
+            self.nodes[k] = node
+            if b.is_game_over():
+                o = b.outcome()
+                node["end"] = 0 if (o and o.winner == self.att) else None
+                node["unknown"] = node["end"] is None
+                continue
+            row = self._row(fen)
+            won, count = self._status(fen, row)
+            if count is not None:
+                node["count"] = count
+                continue
+            if not won:
+                node["unknown"] = True  # AtomicDB doesn't show it won: no count can come from here
+                continue
+            if len(b.piece_map()) <= self.PIECES:
+                node["tb"] = True
+                self.tb.append(k)
+                continue
+            if node["attacker"]:
+                ucis = [m["uci"] for m in (row or {}).get("moves") or []
+                        if ADB_WIN.get(m.get("status")) == ("white" if self.att else "black") and m.get("mate") is None]
+            else:
+                ucis = [m.uci() for m in b.legal_moves]
+            for u in ucis:
+                b.push(chess.Move.from_uci(u))
+                node["kids"].append((u, pos_key(b.fen())))
+                stack.append(b.fen())
+                b.pop()
+            if len(self.nodes) % 200 == 0:
+                self.emit(phase=f"Exploring AtomicDB's lines: {len(self.nodes):,} positions, "
+                                f"{len(self.tb):,} endings so far")
+
+    # -- 2. an ending, proved to mate by provari
+    def _prove(self, fen):
+        """(mate in N, [(fen, mate count), ...] every position of its tree) or (None, [])."""
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="provari-fill-")
+        pvr, graph = os.path.join(tmp, "p.pvr"), os.path.join(tmp, "p.graph")
+        kw = {"creationflags": 0x08000000} if IS_WIN else {}
+        try:
+            out = subprocess.run([self.exe, "prove", fen, "--attacker", "white" if self.att else "black",
+                                  "--shorten", "--seconds", str(self.SECONDS), "--memory", str(self.memory_mb),
+                                  "--proofs", pvr, "--json"], capture_output=True, text=True, cwd=APP_DIR, **kw)
+            res = json.loads((out.stdout.strip().splitlines() or ["{}"])[-1])
+            if not res.get("found") or not os.path.isfile(pvr):
+                return None, []
+            subprocess.run([self.exe, "line", pvr, "--graph", graph], capture_output=True, cwd=APP_DIR, **kw)
+            tree = GraphProof(graph, pvr)
+            try:
+                found = []
+                for i in range(len(tree.starts)):
+                    pos, _, moves = tree.row(i)
+                    b = chess.variant.AtomicBoard(pos)
+                    if b.is_game_over():
+                        continue  # the end itself (a king gone): nothing for AtomicDB to analyse
+                    found.append((pos, tree.value_of(i)))
+                    if b.turn != self.att:
+                        listed = {m[1] for m in moves}
+                        for mv in b.legal_moves:  # the defences the proof leaves out: lost at once
+                            if mv.uci() not in listed:
+                                b.push(mv)
+                                if not b.is_game_over():
+                                    found.append((b.fen(), 1))
+                                b.pop()
+                return res.get("mate"), found
+            finally:
+                tree.close()
+        except (OSError, ValueError) as e:
+            self.log(f"provari couldn't prove {fen}: {e}", "err")
+            return None, []
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # -- 3. every line's count, and the fastest win wherever there's a choice
+    def _counts(self):
+        memo = {}
+
+        def dtm(k):
+            if k in memo:
+                return memo[k]
+            memo[k] = None  # (a line back here counts for nothing)
+            n = self.nodes.get(k)
+            if n is None or n["unknown"]:
+                v = None
+            elif n["end"] is not None:
+                v = n["end"]
+            elif n["count"] is not None:
+                v = n["count"]
+            elif n["tb"]:
+                v = n.get("mate")
+            elif n["attacker"]:
+                vals = [(dtm(c), u, c) for u, c in n["kids"]]
+                vals = [x for x in vals if x[0] is not None]
+                if vals:
+                    best = min(vals)
+                    n["best"] = best[2]
+                    v = best[0] + 1
+                else:
+                    v = None
+            else:
+                vals = [dtm(c) for _, c in n["kids"]]
+                v = None if (not vals or any(x is None for x in vals)) else max(vals)
+            memo[k] = v
+            return v
+        return dtm
+
+    def _wanted(self, root):
+        """The positions to ask for: (fen, mate count), along the fastest wins and every defence."""
+        want, seen = {}, set()
+        stack = [root]
+        while stack:
+            k = stack.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            n = self.nodes[k]
+            if n["count"] is not None or n["end"] is not None:
+                continue
+            if n["tb"]:
+                for fen, v in n.get("tree") or []:
+                    want.setdefault(pos_key(fen), (fen, v))
+                continue
+            want.setdefault(k, (n["fen"], n.get("dtm")))
+            if n["attacker"]:
+                if n.get("best"):
+                    stack.append(n["best"])
+            else:
+                stack.extend(c for _, c in n["kids"])
+        return want
+
+    def run(self):
+        try:
+            self._run()
+        except AtomicDBAuthError as e:
+            self.log(f"AtomicDB sign-in failed: {e}", "err")
+            self.emit(done="Sign-in failed")
+        except Exception as e:
+            self.log(f"Fill in mate counts stopped: {e}", "err")
+            self.emit(done=f"Stopped: {e}")
+
+    def _run(self):
+        root_fen = self.fen
+        rk = pos_key(root_fen)
+        row = self.client.query(root_fen)
+        status = (row or {}).get("status")
+        winner = ADB_WIN.get(status)
+        if winner not in ("white", "black"):
+            self.emit(done="AtomicDB doesn't show this position won", warn=True)
+            return
+        self.att = winner == "white"
+        side = "White" if self.att else "Black"
+        won, count = self._status(root_fen, row)
+        if count is not None:
+            self.log(f"AtomicDB already shows mate in {count} here.", "good")
+            self.emit(done=f"Already mate in {count}")
+            return
+        self.emit(phase="Exploring AtomicDB's lines...")
+        self._explore(root_fen)
+        if self.stopped:
+            return self.emit(done="Stopped")
+        unknown = sum(1 for n in self.nodes.values() if n["unknown"])
+        self.log(f"AtomicDB: {len(self.nodes):,} positions under this one without a count, ending in "
+                 f"{len(self.tb):,} tablebase position{'s' if len(self.tb) != 1 else ''}"
+                 + (f" ({unknown:,} not shown won, which no count can come from)" if unknown else "") + ".")
+        for i, k in enumerate(self.tb, 1):
+            if self.stopped:
+                return self.emit(done="Stopped")
+            n = self.nodes[k]
+            self.emit(phase=f"Proving the endings to mate: {i:,} of {len(self.tb):,}")
+            mate, tree = self._prove(n["fen"])
+            n["mate"], n["tree"] = mate, tree
+            if mate is None:
+                n["unknown"] = True
+                self.log(f"provari found no mate in {self.SECONDS} s for {n['fen']}", "warn")
+        dtm = self._counts()
+        for k, n in self.nodes.items():
+            n["dtm"] = dtm(k)
+        total = dtm(rk)
+        if total is None:
+            self.emit(done="No count can come out of it", warn=True)
+            self.log("Some line under this position has no mate provari could find, or isn't shown won by "
+                     "AtomicDB, so no count can come out of it here.", "err")
+            return
+        want = self._wanted(rk)
+        self.emit(phase=f"Checking which of {len(want):,} positions AtomicDB has a count for...")
+        todo = []
+        for i, (k, (fen, v)) in enumerate(want.items(), 1):
+            if self.stopped:
+                return self.emit(done="Stopped")
+            if i % 100 == 0:
+                self.emit(phase=f"Checking which positions AtomicDB has a count for: {i:,} of {len(want):,}")
+            _, c = self._status(fen, self._row(fen))
+            if c is None or (v is not None and c > v):
+                todo.append((v if v is not None else 99, k, fen))
+        todo.sort()
+        self.log(f"{side} mates in {total} here with best play, as provari works it out. To get AtomicDB to "
+                 f"show it: {len(todo):,} positions to ask for (of {len(want):,} in the lines; the rest have "
+                 "their counts already).", "good")
+        if not todo:
+            self.emit(done=f"Nothing to ask for (mate in {total})")
+            return
+        self.emit(confirm={"todo": len(todo), "total": total, "endings": len(self.tb), "side": side})
+        self.answered.wait()
+        if self.stopped or not self.answer:
+            return self.emit(done="Not sent")
+        sent, waiting_keys, refused = 0, set(), 0
+        while (todo or waiting_keys) and not self.stopped:
+            try:
+                pending = self.client.my_queue()
+            except AtomicDBError as e:
+                if not adb_transient(e):
+                    raise
+                pending = None
+            if pending is not None:
+                waiting_keys = {k for k in waiting_keys if k in pending}
+                room = self.max_waiting - len(waiting_keys)
+                while todo and room > 0 and not self.stopped:
+                    v, k, fen = todo[0]
+                    if self.pace is not None and not self.pace.take(k, v, priority=self.pace.level("share"),
+                                                                   who=id(self), score=1.0):
+                        break
+                    try:
+                        self.client.request(fen)
+                    except AtomicDBError as e:
+                        if adb_transient(e):
+                            break
+                        refused += 1
+                        if refused <= 3:
+                            self.log(f"AtomicDB refused {fen}: {e}", "warn")
+                        todo.pop(0)
+                        continue
+                    todo.pop(0)
+                    sent += 1
+                    room -= 1
+                    waiting_keys.add(k)
+            self.emit(phase=f"Asked for {sent:,} of {sent + len(todo):,} positions; {len(waiting_keys):,} "
+                            "waiting in AtomicDB's queue", bar=(sent - len(waiting_keys), sent + len(todo)))
+            if todo or waiting_keys:
+                self.stop_ev.wait(self.POLL)
+        if self.stopped:
+            return self.emit(done=f"Stopped after {sent:,} requests")
+        self.emit(phase="All analysed: looking the position up again...")
+        for _ in range(6):  # (its counts back up as the analyses come in)
+            self.stop_ev.wait(20)
+            _, c = self._status(root_fen, self.client.query(root_fen))
+            if c is not None:
+                self.log(f"Done: AtomicDB now shows mate in {c} here (provari: mate in {total}).", "good")
+                return self.emit(done=f"AtomicDB: mate in {c}")
+        self.log(f"All {sent:,} positions are analysed, but AtomicDB still shows no count here yet "
+                 f"(provari works out mate in {total}). It may take AtomicDB a while to back the counts up; "
+                 "look again later.", "warn")
+        self.emit(done="Sent - no count shown yet")
+
+
 class App:
     FIRST_LABELS = ("Proving current position", "Sharing completed proofs")
 
@@ -4510,6 +4843,25 @@ class App:
                     "and how much to queue at once.")
         self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
         self.share_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 2))
+        fr = ttk.Frame(sh)
+        fr.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        fr.columnconfigure(1, weight=1)
+        ttk.Label(fr, text="Mate counts", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.v_fill = tk.StringVar(value="Where AtomicDB shows only \"win\" for the board position")
+        ttk.Label(fr, textvariable=self.v_fill, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        self.btn_fill = ttk.Button(fr, text="Fill in mate counts", command=self.fill_toggle)
+        self.btn_fill.grid(row=0, column=2, sticky="e")
+        Tooltip(self.btn_fill,
+                "For the position on the board, where AtomicDB shows \"win\" but no mate count: it closes a line\n"
+                "as won when it reaches a tablebase position (5 pieces or fewer), and tablebases don't say how\n"
+                "long the mate takes.\n\n"
+                "This follows AtomicDB's count-less wins down to those positions, has provari prove each one to\n"
+                "mate (the fastest it can find in 10 s, best play both ways), works out every line's count -\n"
+                "keeping only the fastest win wherever there's a choice - and then asks AtomicDB to analyse\n"
+                "every position of those lines down to the end, closest to mate first, so it can count them up.\n"
+                "It tells you how many requests that takes and asks before sending any.")
+        self.fill_job = None
+        self.fill_q = queue.Queue()
         ttk.Label(sh, textvariable=self.v_share_counts, style="Stat.TLabel").grid(row=2, column=0, columnspan=3, sticky="w")
         ttk.Label(sh, textvariable=self.v_share_phase, style="Stat.TLabel", font=(MONO_FONT, 9)).grid(
             row=3, column=0, columnspan=3, sticky="w")
@@ -6395,6 +6747,56 @@ class App:
         self._refresh_queue()
         return added
 
+    # ---- Fill in mate counts (FillJob)
+    def fill_toggle(self):
+        job = self.fill_job
+        if job is not None and job.is_alive():
+            job.stop()
+            self.v_fill.set("Stopping...")
+            return
+        if not (self.adb_user and self.adb_pass):
+            messagebox.showinfo(APP_NAME, "Sign in to AtomicDB first (Options, in this tab).")
+            return
+        exe = self.exe()
+        if not exe or not os.path.isfile(exe):
+            messagebox.showwarning(APP_NAME, "provari wasn't found (Settings tab).")
+            return
+        if "graph" not in provari_features(exe):
+            messagebox.showwarning(APP_NAME, "Fill in mate counts needs the newer provari (with line --graph). "
+                                             "Replace provari.exe with the latest build.")
+            return
+        fen = self.current_fen()
+        self.write_log("")
+        self.write_log(f"Filling in AtomicDB's mate counts:  {fen}", "head")
+        try:
+            most = self._int(self.v_adb_max, "Most waiting at once", 1)
+        except ValueError:
+            most = 1000
+        self.fill_job = FillJob(self.fill_q, self._adb_client(), exe, fen, max_waiting=most, pace=REQUEST_PACE)
+        self.fill_job.start()
+        self.btn_fill.configure(text="Stop")
+        self.v_fill.set("Starting...")
+
+    def _fill_event(self, ev):
+        job = self.fill_job
+        if "log" in ev:
+            self.write_log(ev["log"], ev.get("tag"))
+        if "phase" in ev:
+            self.v_fill.set(ev["phase"])
+        if "confirm" in ev and job is not None:
+            c = ev["confirm"]
+            job.answer = messagebox.askyesno(
+                APP_NAME, f"{c['side']} mates in {c['total']} here with best play, by provari's count.\n\n"
+                          f"For AtomicDB to show it, {c['todo']:,} position{'s' if c['todo'] != 1 else ''} "
+                          f"(in the lines down from {c['endings']:,} tablebase position"
+                          f"{'s' if c['endings'] != 1 else ''}) need analysing. Ask AtomicDB for them now?")
+            job.answered.set()
+        if "done" in ev:
+            self.v_fill.set(ev["done"])
+            self.btn_fill.configure(text="Fill in mate counts")
+            if ev.get("warn"):
+                self.write_log(f"Fill in mate counts: {ev['done']}.", "warn")
+
     def queue_add_current(self):
         self._queue_add([self.current_fen()])
 
@@ -6549,6 +6951,11 @@ class App:
         try:
             while True:
                 self._share_event(self.share_q.get_nowait()[1])
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                self._fill_event(self.fill_q.get_nowait())
         except queue.Empty:
             pass
         try:
