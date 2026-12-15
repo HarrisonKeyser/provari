@@ -4844,7 +4844,7 @@ class App:
         self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
         self.share_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 2))
         fr = ttk.Frame(sh)
-        fr.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        fr.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         fr.columnconfigure(1, weight=1)
         ttk.Label(fr, text="Mate counts", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         self.v_fill = tk.StringVar(value="Where AtomicDB shows only \"win\" for the board position")
