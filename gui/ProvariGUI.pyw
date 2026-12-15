@@ -3629,7 +3629,10 @@ class FillJob(threading.Thread):
     tablebases (PIECES), and those know who wins but not how many moves it takes, so the counts
     stop there. This job:
       1. follows AtomicDB's count-less wins from the position down to those tablebase positions
-         (on the attacker's turn its count-less winning moves; on the defender's, every reply),
+         (on the attacker's turn its count-less winning moves; on the defender's, every reply) - and
+         to any other count-less win it doesn't show the way on from (it closes some positions of
+         more pieces by tablebase too, listing no moves; and a won position's reply may have no
+         entry): those endings are proved locally all the same (see _endings),
       2. has provari prove each of them locally, without tablebases (so all the way to the king
          exploding): first any mate (FIRST seconds, looking for shorter as it goes), then capped
          searches (CAP seconds each), halving the gap between the shortest mate found and the
@@ -3745,6 +3748,33 @@ class FillJob(threading.Thread):
             if len(self.nodes) % 200 == 0:
                 self.emit(phase=f"Exploring AtomicDB's lines: {len(self.nodes):,} positions, "
                                 f"{len(self.tb):,} endings so far")
+
+    def _endings(self, root):
+        """Count-less wins AtomicDB doesn't show the way on from become endings to prove locally:
+        on the attacker's turn, no count-less winning move to follow (or none leading anywhere); on
+        the defender's, a reply it doesn't show won. Then only the endings still reached count."""
+        changed = True
+        while changed:
+            changed = False
+            for k, n in self.nodes.items():
+                if n["tb"] or n["count"] is not None or n["end"] is not None or n["unknown"]:
+                    continue
+                kids = [self.nodes.get(c) for _, c in n["kids"]]
+                if n["attacker"]:
+                    blocked = not kids or all(c is None or c["unknown"] for c in kids)
+                else:
+                    blocked = any(c is None or c["unknown"] for c in kids)
+                if blocked:
+                    n["tb"], n["kids"] = True, []
+                    changed = True
+        reached, stack = set(), [root]
+        while stack:
+            k = stack.pop()
+            if k in reached or k not in self.nodes:
+                continue
+            reached.add(k)
+            stack.extend(c for _, c in self.nodes[k]["kids"])
+        self.tb = [k for k, n in self.nodes.items() if n["tb"] and k in reached]
 
     # -- 2. an ending, proved to mate by provari
     def _search(self, fen, pvr, seconds, most=None, shorten=False):
@@ -3938,9 +3968,10 @@ class FillJob(threading.Thread):
         self._explore(root_fen)
         if self.stopped:
             return self.emit(done="Stopped")
+        self._endings(rk)
         unknown = sum(1 for n in self.nodes.values() if n["unknown"])
-        self.log(f"AtomicDB: {len(self.nodes):,} positions under this one without a count, ending in "
-                 f"{len(self.tb):,} tablebase position{'s' if len(self.tb) != 1 else ''}"
+        self.log(f"AtomicDB: {len(self.nodes):,} position{'s' if len(self.nodes) != 1 else ''} from here without a count, ending in "
+                 f"{len(self.tb):,} position{'s' if len(self.tb) != 1 else ''} to prove to mate here"
                  + (f" ({unknown:,} not shown won, which no count can come from)" if unknown else "") + ".")
         from concurrent.futures import ThreadPoolExecutor
         self.emit(phase=f"Proving {len(self.tb):,} ending{'s' if len(self.tb) != 1 else ''} to mate...")
