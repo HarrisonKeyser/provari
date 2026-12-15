@@ -3631,7 +3631,12 @@ class FillJob(threading.Thread):
       1. follows AtomicDB's count-less wins from the position down to those tablebase positions
          (on the attacker's turn its count-less winning moves; on the defender's, every reply),
       2. has provari prove each of them locally, without tablebases (so all the way to the king
-         exploding), looking for shorter and shorter wins (SECONDS each) for best play both ways,
+         exploding): first any mate (FIRST seconds, looking for shorter as it goes), then capped
+         searches (CAP seconds each), halving the gap between the shortest mate found and the
+         longest ruled out, for best play both ways - a search told how long a mate to look for finds
+         it far sooner than one that isn't, and takes about as long whatever the cap (one ending:
+         no mate in 10 s, then 123, 24, 14 by 60 s; capped at 20, 16, 14, 13, 12: 30-67 s each).
+         Several endings are proved at once (WORKERS),
       3. works out every line's mate count from there up, and keeps, wherever the attacker has
          several count-less wins, only the fastest,
       4. asks AtomicDB to analyse every position of the trees that gives - the attacker's move and
@@ -3642,7 +3647,10 @@ class FillJob(threading.Thread):
 
     PIECES = 5           # AtomicDB closes positions of this many pieces or fewer by tablebase
     EXPLORE_MAX = 20000  # positions of AtomicDB's to look at, at most
-    SECONDS = 10         # provari's time per ending to find its fastest mate
+    FIRST = 30           # provari's time for an ending's first mate (shortening as it goes)
+    CAP = 90             # and for each capped search after it (see _prove)
+    SECONDS = FIRST      # (for messages)
+    WORKERS = max(1, min(4, (os.cpu_count() or 2) // 4))  # endings proved at once
     POLL = 10            # seconds between looks at the queue while requests are out
 
     def __init__(self, out_q, client, exe, fen, memory_mb=512, max_waiting=1000, pace=None):
@@ -3653,6 +3661,7 @@ class FillJob(threading.Thread):
         self.answer = False
         self.rows, self.nodes, self.tb = {}, {}, []
         self.att = None
+        self.procs = set()  # provari searches running (killed on Stop)
 
     # -- talking to the window
     def emit(self, **kw):
@@ -3664,6 +3673,11 @@ class FillJob(threading.Thread):
     def stop(self):
         self.stop_ev.set()
         self.answered.set()
+        for proc in list(self.procs):
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     @property
     def stopped(self):
@@ -3733,46 +3747,86 @@ class FillJob(threading.Thread):
                                 f"{len(self.tb):,} endings so far")
 
     # -- 2. an ending, proved to mate by provari
+    def _search(self, fen, pvr, seconds, most=None, shorten=False):
+        """One provari search for the attacker's win: its JSON result, or {} (stopped, or failed)."""
+        args = [self.exe, "prove", fen, "--attacker", "white" if self.att else "black",
+                "--seconds", str(seconds), "--memory", str(self.memory_mb), "--proofs", pvr, "--json"]
+        if most:
+            args += ["--most", str(most)]
+        if shorten:
+            args.append("--shorten")
+        kw = {"creationflags": 0x08000000} if IS_WIN else {}
+        if self.stopped:
+            return {}
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, cwd=APP_DIR, **kw)
+        self.procs.add(proc)
+        try:
+            out, _ = proc.communicate()
+        finally:
+            self.procs.discard(proc)
+        if self.stopped or proc.returncode != 0:
+            return {}
+        try:
+            return json.loads((out.strip().splitlines() or ["{}"])[-1])
+        except ValueError:
+            return {}
+
     def _prove(self, fen):
         """(mate in N, [(fen, mate count), ...] every position of its tree) or (None, [])."""
         import tempfile
+        import shutil
         tmp = tempfile.mkdtemp(prefix="provari-fill-")
-        pvr, graph = os.path.join(tmp, "p.pvr"), os.path.join(tmp, "p.graph")
-        kw = {"creationflags": 0x08000000} if IS_WIN else {}
+        best, best_pvr = None, None
         try:
-            out = subprocess.run([self.exe, "prove", fen, "--attacker", "white" if self.att else "black",
-                                  "--shorten", "--seconds", str(self.SECONDS), "--memory", str(self.memory_mb),
-                                  "--proofs", pvr, "--json"], capture_output=True, text=True, cwd=APP_DIR, **kw)
-            res = json.loads((out.stdout.strip().splitlines() or ["{}"])[-1])
-            if not res.get("found") or not os.path.isfile(pvr):
+            pvr = os.path.join(tmp, "first.pvr")
+            res = self._search(fen, pvr, self.FIRST, shorten=True)
+            if res.get("found") and os.path.isfile(pvr):
+                best, best_pvr = res.get("mate"), pvr
+            # the shortest mate lies in [low, best]: halve that gap - a cap that finds a mate brings
+            # best down to it; one that doesn't (none, or none in time) rules the cap out
+            low = 1
+            while best and low < best and not self.stopped:
+                cap = (low + best - 1) // 2 if best - low > 1 else low
+                pvr = os.path.join(tmp, f"in{cap}.pvr")
+                res = self._search(fen, pvr, self.CAP, most=cap)
+                if res.get("found") and os.path.isfile(pvr):
+                    best, best_pvr = res.get("mate"), pvr
+                else:
+                    low = cap + 1
+            if best is None or self.stopped:
                 return None, []
-            subprocess.run([self.exe, "line", pvr, "--graph", graph], capture_output=True, cwd=APP_DIR, **kw)
-            tree = GraphProof(graph, pvr)
-            try:
-                found = []
-                for i in range(len(tree.starts)):
-                    pos, _, moves = tree.row(i)
-                    b = chess.variant.AtomicBoard(pos)
-                    if b.is_game_over():
-                        continue  # the end itself (a king gone): nothing for AtomicDB to analyse
-                    found.append((pos, tree.value_of(i)))
-                    if b.turn != self.att:
-                        listed = {m[1] for m in moves}
-                        for mv in b.legal_moves:  # the defences the proof leaves out: lost at once
-                            if mv.uci() not in listed:
-                                b.push(mv)
-                                if not b.is_game_over():
-                                    found.append((b.fen(), 1))
-                                b.pop()
-                return res.get("mate"), found
-            finally:
-                tree.close()
+            return best, self._tree(best_pvr, os.path.join(tmp, "p.graph"))
         except (OSError, ValueError) as e:
             self.log(f"provari couldn't prove {fen}: {e}", "err")
             return None, []
         finally:
-            import shutil
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _tree(self, pvr, graph):
+        """Every position of a proof's tree, with its mate count - and the defences it leaves out
+        (lost at once), which AtomicDB needs a count for too - but not the ends themselves."""
+        kw = {"creationflags": 0x08000000} if IS_WIN else {}
+        subprocess.run([self.exe, "line", pvr, "--graph", graph], capture_output=True, cwd=APP_DIR, **kw)
+        tree = GraphProof(graph, pvr)
+        try:
+            found = []
+            for i in range(len(tree.starts)):
+                pos, _, moves = tree.row(i)
+                b = chess.variant.AtomicBoard(pos)
+                if b.is_game_over():
+                    continue  # the end itself (a king gone): nothing for AtomicDB to analyse
+                found.append((pos, tree.value_of(i)))
+                if b.turn != self.att:
+                    listed = {m[1] for m in moves}
+                    for mv in b.legal_moves:  # the defences the proof leaves out: lost at once
+                        if mv.uci() not in listed:
+                            b.push(mv)
+                            if not b.is_game_over():
+                                found.append((b.fen(), 1))
+                            b.pop()
+            return found
+        finally:
+            tree.close()
 
     # -- 3. every line's count, and the fastest win wherever there's a choice
     def _counts(self):
@@ -3823,7 +3877,7 @@ class FillJob(threading.Thread):
                 return n["fen"], (f"AtomicDB doesn't show it won (its status: {status}), so no count can come "
                                   "up through it; Prove it, or share a proof of it, first")
             if n["tb"]:
-                return n["fen"], f"provari found no mate there within {self.SECONDS} s"
+                return n["fen"], f"provari found no mate there within {self.FIRST} s"
             bad = [c for _, c in n["kids"] if dtm(c) is None]
             if not bad:
                 return n["fen"], "it has no move AtomicDB shows winning without a count"
@@ -3888,16 +3942,23 @@ class FillJob(threading.Thread):
         self.log(f"AtomicDB: {len(self.nodes):,} positions under this one without a count, ending in "
                  f"{len(self.tb):,} tablebase position{'s' if len(self.tb) != 1 else ''}"
                  + (f" ({unknown:,} not shown won, which no count can come from)" if unknown else "") + ".")
-        for i, k in enumerate(self.tb, 1):
-            if self.stopped:
-                return self.emit(done="Stopped")
-            n = self.nodes[k]
-            self.emit(phase=f"Proving the endings to mate: {i:,} of {len(self.tb):,}")
-            mate, tree = self._prove(n["fen"])
-            n["mate"], n["tree"] = mate, tree
-            if mate is None:
-                n["unknown"] = True
-                self.log(f"provari found no mate in {self.SECONDS} s for {n['fen']}", "warn")
+        from concurrent.futures import ThreadPoolExecutor
+        self.emit(phase=f"Proving {len(self.tb):,} ending{'s' if len(self.tb) != 1 else ''} to mate...")
+        done = 0
+        with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+            futures = {pool.submit(self._prove, self.nodes[k]["fen"]): k for k in self.tb}
+            from concurrent.futures import as_completed
+            for f in as_completed(futures):
+                n = self.nodes[futures[f]]
+                mate, tree = f.result()
+                n["mate"], n["tree"] = mate, tree
+                done += 1
+                if mate is None and not self.stopped:
+                    n["unknown"] = True
+                    self.log(f"provari found no mate in {self.FIRST} s for {n['fen']}", "warn")
+                self.emit(phase=f"Proving the endings to mate: {done:,} of {len(self.tb):,} done")
+        if self.stopped:
+            return self.emit(done="Stopped")
         dtm = self._counts()
         for k, n in self.nodes.items():
             n["dtm"] = dtm(k)
