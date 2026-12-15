@@ -3807,6 +3807,29 @@ class FillJob(threading.Thread):
             return v
         return dtm
 
+    def _stuck(self, k, dtm):
+        """(FEN, why) where a line without a count first gets stuck, going down from k."""
+        seen = set()
+        while k not in seen:
+            seen.add(k)
+            n = self.nodes.get(k)
+            if n is None:
+                return "?", "it wasn't reached"
+            if n["unknown"] and n["end"] is None and not n["tb"] and n["count"] is None:
+                b = chess.variant.AtomicBoard(n["fen"])
+                if b.is_game_over():
+                    return n["fen"], "the game ends there, but not in the attacker's favour"
+                status = (self.rows.get(k) or {}).get("status") or "not in AtomicDB"
+                return n["fen"], (f"AtomicDB doesn't show it won (its status: {status}), so no count can come "
+                                  "up through it; Prove it, or share a proof of it, first")
+            if n["tb"]:
+                return n["fen"], f"provari found no mate there within {self.SECONDS} s"
+            bad = [c for _, c in n["kids"] if dtm(c) is None]
+            if not bad:
+                return n["fen"], "it has no move AtomicDB shows winning without a count"
+            k = bad[0]
+        return self.nodes[k]["fen"], "the line comes back on itself"
+
     def _wanted(self, root):
         """The positions to ask for: (fen, mate count), along the fastest wins and every defence."""
         want, seen = {}, set()
@@ -3880,9 +3903,10 @@ class FillJob(threading.Thread):
             n["dtm"] = dtm(k)
         total = dtm(rk)
         if total is None:
-            self.emit(done="No count can come out of it", warn=True)
-            self.log("Some line under this position has no mate provari could find, or isn't shown won by "
-                     "AtomicDB, so no count can come out of it here.", "err")
+            where, why = self._stuck(rk, dtm)
+            self.emit(done="Stuck - see the Output tab", warn=True)
+            self.log(f"No mate count can be worked out here: a line under it gets stuck at {where} - {why}. "
+                     "Nothing was sent.", "err")
             return
         want = self._wanted(rk)
         self.emit(phase=f"Checking which of {len(want):,} positions AtomicDB has a count for...")
