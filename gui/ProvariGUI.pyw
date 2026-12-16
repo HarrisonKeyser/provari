@@ -3706,6 +3706,7 @@ class FillJob(threading.Thread):
         self.answer = False
         self.rows, self.nodes, self.tb = {}, {}, []
         self.att = None
+        self.refused = 0    # requests AtomicDB refused
         self.procs = set()  # provari searches running (killed on Stop)
 
     # -- talking to the window
@@ -3994,6 +3995,110 @@ class FillJob(threading.Thread):
                 stack.extend(c for _, c in n["kids"])
         return want
 
+    # -- 4. asking AtomicDB, a wave at a time
+    TRIES = 2  # times a position is asked for, if AtomicDB still shows no count after analysing it
+
+    def _ply(self, fen, v):
+        """Plies to mate with best play. What a position's count rests on is always fewer plies from
+        mate: the attacker's fastest move, or every reply of the defender."""
+        if v is None:
+            return 10 ** 6
+        return 2 * v - 1 if (fen.split()[1] == "w") == self.att else 2 * v
+
+    def _send(self, todo):
+        """Asks AtomicDB for `todo` [(count, key, fen)] in waves, the positions nearest mate first, each
+        wave only once the one before has its counts. AtomicDB works a position's count out when it
+        analyses it, from what the positions below have then, and doesn't look at it again: requests
+        sent together are analysed in parallel, in any order, so a position analysed before the ones
+        below it had their counts kept no count for good (and the root with it). Each wave is looked
+        up once analysed; a position still without a count is asked for again (TRIES). Returns how
+        many requests were sent."""
+        waves = {}
+        for v, k, fen in todo:
+            waves.setdefault(self._ply(fen, v), []).append((v, k, fen))
+        total, sent, done, stuck = len(todo), 0, 0, []
+        for wi, ply in enumerate(sorted(waves), 1):
+            wave = waves[ply]
+            for attempt in range(self.TRIES):
+                n, gone = self._send_wave(wave, done, total, wi, len(waves))
+                sent += n
+                if self.stopped:
+                    return sent
+                left = []
+                for i, (v, k, fen) in enumerate(wave):
+                    if self.stopped:
+                        return sent
+                    if k in gone:
+                        continue
+                    if i % 50 == 0:
+                        self.emit(phase=f"Wave {wi:,} of {len(waves):,}: checking AtomicDB's counts "
+                                        f"({i:,} of {len(wave):,})")
+                    try:
+                        row = self.rows[k] = self.client.query(fen)
+                    except AtomicDBError as e:
+                        if not adb_transient(e):
+                            raise
+                        left.append((v, k, fen))
+                        continue
+                    if self._status(fen, row)[1] is None:
+                        left.append((v, k, fen))
+                if not left:
+                    break
+                if attempt + 1 < self.TRIES:
+                    self.log(f"Wave {wi} ({ply} plies from mate): AtomicDB shows no count yet for "
+                             f"{len(left):,} of {len(wave):,} positions - asking again.")
+                wave = left
+            else:
+                stuck.extend(left)
+                self.log(f"Wave {wi} ({ply} plies from mate): AtomicDB still shows no count for {len(left):,} "
+                         f"position{'s' if len(left) != 1 else ''} after {self.TRIES} requests, e.g. "
+                         f"{left[0][2]} - the positions above them may not get counts either.", "warn")
+            done += len(waves[ply])
+        if stuck:
+            self.log(f"{len(stuck):,} positions never got a count from AtomicDB.", "warn")
+        return sent
+
+    def _send_wave(self, wave, done, total, wi, waves):
+        """Asks for every position of one wave, at most max_waiting at a time, and waits until AtomicDB
+        has analysed them all. Returns (requests sent, keys AtomicDB refused)."""
+        todo, sent, waiting, gone = list(wave), 0, set(), set()
+        while (todo or waiting) and not self.stopped:
+            try:
+                pending = self.client.my_queue()
+            except AtomicDBError as e:
+                if not adb_transient(e):
+                    raise
+                pending = None
+            if pending is not None:
+                waiting = {k for k in waiting if k in pending}
+                room = self.max_waiting - len(waiting)
+                while todo and room > 0 and not self.stopped:
+                    v, k, fen = todo[0]
+                    if self.pace is not None and not self.pace.take(k, v, priority=self.pace.level("share"),
+                                                                   who=id(self), score=1.0):
+                        break
+                    try:
+                        self.client.request(fen)
+                    except AtomicDBError as e:
+                        if adb_transient(e):
+                            break
+                        self.refused += 1
+                        if self.refused <= 3:
+                            self.log(f"AtomicDB refused {fen}: {e}", "warn")
+                        gone.add(k)
+                        todo.pop(0)
+                        continue
+                    todo.pop(0)
+                    sent += 1
+                    room -= 1
+                    waiting.add(k)
+            got = len(wave) - len(todo) - len(waiting)
+            self.emit(phase=f"Wave {wi:,} of {waves:,}: {got:,} of {len(wave):,} analysed, {len(waiting):,} "
+                            "waiting in AtomicDB's queue", bar=(done + got, total))
+            if todo or waiting:
+                self.stop_ev.wait(self.POLL)
+        return sent, gone
+
     def run(self):
         try:
             self._run()
@@ -4083,40 +4188,7 @@ class FillJob(threading.Thread):
         if self.stopped or not self.answer:
             return self.emit(done="Not sent")
         self.emit(step=4, phase=f"Asking AtomicDB for {len(todo):,} positions...", bar=(0, len(todo)))
-        sent, waiting_keys, refused = 0, set(), 0
-        while (todo or waiting_keys) and not self.stopped:
-            try:
-                pending = self.client.my_queue()
-            except AtomicDBError as e:
-                if not adb_transient(e):
-                    raise
-                pending = None
-            if pending is not None:
-                waiting_keys = {k for k in waiting_keys if k in pending}
-                room = self.max_waiting - len(waiting_keys)
-                while todo and room > 0 and not self.stopped:
-                    v, k, fen = todo[0]
-                    if self.pace is not None and not self.pace.take(k, v, priority=self.pace.level("share"),
-                                                                   who=id(self), score=1.0):
-                        break
-                    try:
-                        self.client.request(fen)
-                    except AtomicDBError as e:
-                        if adb_transient(e):
-                            break
-                        refused += 1
-                        if refused <= 3:
-                            self.log(f"AtomicDB refused {fen}: {e}", "warn")
-                        todo.pop(0)
-                        continue
-                    todo.pop(0)
-                    sent += 1
-                    room -= 1
-                    waiting_keys.add(k)
-            self.emit(phase=f"Asked for {sent:,} of {sent + len(todo):,} positions; {len(waiting_keys):,} "
-                            "waiting in AtomicDB's queue", bar=(sent - len(waiting_keys), sent + len(todo)))
-            if todo or waiting_keys:
-                self.stop_ev.wait(self.POLL)
+        sent = self._send(todo)
         if self.stopped:
             return self.emit(done=f"Stopped after {sent:,} requests")
         self.emit(step=5, phase="All analysed: looking the position up again...")
@@ -4126,9 +4198,9 @@ class FillJob(threading.Thread):
             if c is not None:
                 self.log(f"Done: AtomicDB now shows mate in {c} here (provari: mate in {total}).", "good")
                 return self.emit(done=f"Done: AtomicDB shows mate in {c}", ok=True)
-        self.log(f"All {sent:,} positions are analysed, but AtomicDB still shows no count here yet "
-                 f"(provari works out mate in {total}). It may take AtomicDB a while to back the counts up; "
-                 "look again later.", "warn")
+        self.log(f"All {len(todo):,} positions are analysed ({sent:,} requests), but AtomicDB still shows no "
+                 f"count here yet (provari works out mate in {total}). Look again later; if it still shows none, "
+                 "run Fill in mate counts again: it asks only for what's still missing.", "warn")
         self.emit(done="Sent - no count shown yet")
 
 
