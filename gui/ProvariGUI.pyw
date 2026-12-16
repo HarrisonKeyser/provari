@@ -3902,36 +3902,49 @@ class FillJob(threading.Thread):
 
     # -- 3. every line's count, and the fastest win wherever there's a choice
     def _counts(self):
-        memo = {}
-
-        def dtm(k):
-            if k in memo:
-                return memo[k]
-            memo[k] = None  # (a line back here counts for nothing)
-            n = self.nodes.get(k)
-            if n is None or n["unknown"]:
-                v = None
-            elif n["end"] is not None:
-                v = n["end"]
+        """Every position's mate count with best play, as a function of its key (None: none comes
+        out). Worked out bottom-up, again and again until nothing changes, rather than by recursion:
+        AtomicDB's lines come back round to positions they have passed (kings walking to and fro),
+        and a count worked out while a line was still open came out None for good (a position whose
+        every move then had a count was reported stuck). From the ends, counts only ever come down:
+        the attacker's position is 1 + its fastest counted move (kept as n["best"]), the defender's
+        the longest of its replies once all have one - so a line round in a circle never counts."""
+        val, open_ = {}, []
+        for k, n in self.nodes.items():
+            if n["unknown"]:
+                continue
+            if n["end"] is not None:
+                val[k] = n["end"]
             elif n["count"] is not None:
-                v = n["count"]
+                val[k] = n["count"]
             elif n["tb"]:
-                v = n.get("mate")
-            elif n["attacker"]:
-                vals = [(dtm(c), u, c) for u, c in n["kids"]]
-                vals = [x for x in vals if x[0] is not None]
-                if vals:
+                if n.get("mate") is not None:
+                    val[k] = n["mate"]
+            else:
+                open_.append(k)
+        open_.reverse()  # explored from the top down: the deepest first
+        changed = True
+        while changed and not self.stopped:
+            changed = False
+            for k in open_:
+                n = self.nodes[k]
+                if n["attacker"]:
+                    vals = [(val[c], u, c) for u, c in n["kids"] if val.get(c) is not None]
+                    if not vals:
+                        continue
                     best = min(vals)
-                    n["best"] = best[2]
                     v = best[0] + 1
                 else:
-                    v = None
-            else:
-                vals = [dtm(c) for _, c in n["kids"]]
-                v = None if (not vals or any(x is None for x in vals)) else max(vals)
-            memo[k] = v
-            return v
-        return dtm
+                    vals = [val.get(c) for _, c in n["kids"]]
+                    if not vals or any(x is None for x in vals):
+                        continue
+                    best, v = None, max(vals)
+                if val.get(k) is None or v < val[k]:
+                    val[k] = v
+                    if best:
+                        n["best"] = best[2]
+                    changed = True
+        return val.get
 
     def _stuck(self, k, dtm):
         """(FEN, why) where a line without a count first gets stuck, going down from k."""
@@ -3954,7 +3967,8 @@ class FillJob(threading.Thread):
             if not bad:
                 return n["fen"], "it has no move AtomicDB shows winning without a count"
             k = bad[0]
-        return self.nodes[k]["fen"], "the line comes back on itself"
+        return self.nodes[k]["fen"], ("AtomicDB's count-less wins from there only lead round in a circle back to it; "
+                                      "Prove it, or share a proof of it, first")
 
     def _wanted(self, root):
         """The positions to ask for: (fen, mate count), along the fastest wins and every defence."""
@@ -4004,9 +4018,9 @@ class FillJob(threading.Thread):
         won, count = self._status(root_fen, row)
         if count is not None:
             self.log(f"AtomicDB already shows mate in {count} here.", "good")
-            self.emit(done=f"Already mate in {count}")
+            self.emit(done=f"AtomicDB already shows mate in {count}", ok=True)
             return
-        self.emit(phase="Exploring AtomicDB's lines...")
+        self.emit(step=1, phase="Exploring AtomicDB's lines...")
         self._explore(root_fen)
         if self.stopped:
             return self.emit(done="Stopped")
@@ -4016,7 +4030,8 @@ class FillJob(threading.Thread):
                  f"{len(self.tb):,} position{'s' if len(self.tb) != 1 else ''} to prove to mate here"
                  + (f" ({unknown:,} not shown won, which no count can come from)" if unknown else "") + ".")
         from concurrent.futures import ThreadPoolExecutor
-        self.emit(phase=f"Proving {len(self.tb):,} ending{'s' if len(self.tb) != 1 else ''} to mate...")
+        self.emit(step=2, phase=f"Proving {len(self.tb):,} ending{'s' if len(self.tb) != 1 else ''} to mate...",
+                  bar=(0, len(self.tb)))
         done = 0
         with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
             futures = {pool.submit(self._prove, self.nodes[k]["fen"]): k for k in self.tb}
@@ -4029,16 +4044,18 @@ class FillJob(threading.Thread):
                 if mate is None and not self.stopped:
                     n["unknown"] = True
                     self.log(f"provari found no mate in {self.FIRST} s for {n['fen']}", "warn")
-                self.emit(phase=f"Proving the endings to mate: {done:,} of {len(self.tb):,} done")
+                self.emit(phase=f"Proving the endings to mate: {done:,} of {len(self.tb):,} done",
+                          bar=(done, len(self.tb)))
         if self.stopped:
             return self.emit(done="Stopped")
+        self.emit(step=3, phase="Working out every line's mate count...")
         dtm = self._counts()
         for k, n in self.nodes.items():
             n["dtm"] = dtm(k)
         total = dtm(rk)
         if total is None:
             where, why = self._stuck(rk, dtm)
-            self.emit(done="Stuck - see the Output tab", warn=True)
+            self.emit(done="Stuck: no mate count can be worked out here", warn=True)
             self.log(f"No mate count can be worked out here: a line under it gets stuck at {where} - {why}. "
                      "Nothing was sent.", "err")
             return
@@ -4049,7 +4066,8 @@ class FillJob(threading.Thread):
             if self.stopped:
                 return self.emit(done="Stopped")
             if i % 100 == 0:
-                self.emit(phase=f"Checking which positions AtomicDB has a count for: {i:,} of {len(want):,}")
+                self.emit(phase=f"Checking which positions AtomicDB has a count for: {i:,} of {len(want):,}",
+                          bar=(i, len(want)))
             _, c = self._status(fen, self._row(fen))
             if c is None or (v is not None and c > v):
                 todo.append((v if v is not None else 99, k, fen))
@@ -4058,12 +4076,13 @@ class FillJob(threading.Thread):
                  f"show it: {len(todo):,} positions to ask for (of {len(want):,} in the lines; the rest have "
                  "their counts already).", "good")
         if not todo:
-            self.emit(done=f"Nothing to ask for (mate in {total})")
+            self.emit(done=f"Nothing to ask for (mate in {total})", ok=True)
             return
         self.emit(confirm={"todo": len(todo), "total": total, "endings": len(self.tb), "side": side})
         self.answered.wait()
         if self.stopped or not self.answer:
             return self.emit(done="Not sent")
+        self.emit(step=4, phase=f"Asking AtomicDB for {len(todo):,} positions...", bar=(0, len(todo)))
         sent, waiting_keys, refused = 0, set(), 0
         while (todo or waiting_keys) and not self.stopped:
             try:
@@ -4100,13 +4119,13 @@ class FillJob(threading.Thread):
                 self.stop_ev.wait(self.POLL)
         if self.stopped:
             return self.emit(done=f"Stopped after {sent:,} requests")
-        self.emit(phase="All analysed: looking the position up again...")
+        self.emit(step=5, phase="All analysed: looking the position up again...")
         for _ in range(6):  # (its counts back up as the analyses come in)
             self.stop_ev.wait(20)
             _, c = self._status(root_fen, self.client.query(root_fen))
             if c is not None:
                 self.log(f"Done: AtomicDB now shows mate in {c} here (provari: mate in {total}).", "good")
-                return self.emit(done=f"AtomicDB: mate in {c}")
+                return self.emit(done=f"Done: AtomicDB shows mate in {c}", ok=True)
         self.log(f"All {sent:,} positions are analysed, but AtomicDB still shows no count here yet "
                  f"(provari works out mate in {total}). It may take AtomicDB a while to back the counts up; "
                  "look again later.", "warn")
@@ -4326,6 +4345,9 @@ class App:
         st.configure("Stat.TLabel", foreground=p["muted"], font=(UI_FONT, 9))
         st.configure("Summary.TLabel", foreground=p["muted"], font=(UI_FONT, 10))
         st.configure("Rec.TLabel", font=(UI_FONT, 10, "bold"))
+        st.configure("StepTodo.TLabel", foreground=p["muted"], font=(UI_FONT, 10))
+        st.configure("StepNow.TLabel", foreground=p["accent"], font=(UI_FONT, 10, "bold"))
+        st.configure("StepDone.TLabel", foreground=p["good"], font=(UI_FONT, 10))
         st.configure("Pill.TLabel", background=p["soft_bg"], foreground=p["soft_fg"],
                      font=(UI_FONT, 10, "bold"), padding=(10, 4))
         st.configure("Big.Accent.TButton", font=(UI_FONT, 11, "bold"), padding=(18, 6))
@@ -4339,7 +4361,7 @@ class App:
         st.configure("Treeview", rowheight=int(26 * self.root.winfo_fpixels("1i") / 96))
         bg = st.lookup(".", "background") or p["bg"]
         self.root.configure(bg=bg)
-        for t in (self.log, self.explore_txt):
+        for t in [self.log, self.explore_txt] + ([self.fill_log] if getattr(self, "fill_log", None) else []):
             t.configure(bg=p["text_bg"], fg=p["text_fg"], insertbackground=p["text_fg"],
                         selectbackground=p["sel"], selectforeground=p["text_fg"] if mode == "light" else "#fff")
             t.tag_configure("cmd", foreground=p["cmd"])
@@ -5001,25 +5023,6 @@ class App:
                     "and how much to queue at once.")
         self.share_bar = ttk.Progressbar(sh, maximum=1, value=0)
         self.share_bar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 2))
-        fr = ttk.Frame(sh)
-        fr.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
-        fr.columnconfigure(1, weight=1)
-        ttk.Label(fr, text="Mate counts", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        self.v_fill = tk.StringVar(value="Where AtomicDB shows only \"win\" for the board position")
-        ttk.Label(fr, textvariable=self.v_fill, style="Stat.TLabel").grid(row=0, column=1, sticky="w", padx=10)
-        self.btn_fill = ttk.Button(fr, text="Fill in mate counts", command=self.fill_toggle)
-        self.btn_fill.grid(row=0, column=2, sticky="e")
-        Tooltip(self.btn_fill,
-                "For the position on the board, where AtomicDB shows \"win\" but no mate count: it closes a line\n"
-                "as won when it reaches a tablebase position (5 pieces or fewer), and tablebases don't say how\n"
-                "long the mate takes.\n\n"
-                "This follows AtomicDB's count-less wins down to those positions, has provari prove each one to\n"
-                "mate (the fastest it can find in 10 s, best play both ways), works out every line's count -\n"
-                "keeping only the fastest win wherever there's a choice - and then asks AtomicDB to analyse\n"
-                "every position of those lines down to the end, closest to mate first, so it can count them up.\n"
-                "It tells you how many requests that takes and asks before sending any.")
-        self.fill_job = None
-        self.fill_q = queue.Queue()
         ttk.Label(sh, textvariable=self.v_share_counts, style="Stat.TLabel").grid(row=2, column=0, columnspan=3, sticky="w")
         ttk.Label(sh, textvariable=self.v_share_phase, style="Stat.TLabel", font=(MONO_FONT, 9)).grid(
             row=3, column=0, columnspan=3, sticky="w")
@@ -5111,6 +5114,100 @@ class App:
         Tooltip(cbx, tip)
         box, self.share_log = self._text_box(tab_a, 3)
         box.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        self._build_fill_tab(self.nb)
+
+    FILL_STEPS = ("Explore", "Prove endings", "Count", "Ask AtomicDB", "Check")
+
+    def _build_fill_tab(self, nb):
+        """Mate counts tab: Fill in mate counts (FillJob) for the board position."""
+        self.fill_job = None
+        self.fill_q = queue.Queue()
+        tab = self.tab_fill = ttk.Frame(nb, padding=10)
+        nb.add(tab, text="  Mate counts  ")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(4, weight=1)
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="Fill in mate counts", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.v_fill_pos = tk.StringVar(value="")
+        pos = ttk.Label(top, textvariable=self.v_fill_pos, style="Stat.TLabel", font=(MONO_FONT, 9))
+        pos.grid(row=0, column=1, sticky="w", padx=10)
+        Tooltip(pos, "The position it works on: the one on the board (while it runs, the one it started with).")
+        about = ttk.Label(top, text="ⓘ  What it does", style="Hint.TLabel", cursor="question_arrow")
+        about.grid(row=0, column=2, sticky="e", padx=(0, 10))
+        Tooltip(about,
+                "For the position on the board, where AtomicDB shows \"win\" but no mate count.\n\n"
+                "AtomicDB closes a line as won when it reaches a tablebase position, and tablebases don't say\n"
+                "how long the mate takes. This:\n"
+                "  1. follows AtomicDB's count-less wins down to those endings,\n"
+                "  2. has provari prove each ending to mate - the fastest it can find, best play both ways,\n"
+                "  3. works out every line's count, keeping only the fastest win wherever there's a choice,\n"
+                "  4. asks AtomicDB to analyse every position of those lines, closest to mate first -\n"
+                "     after telling you how many requests that takes and asking you,\n"
+                "  5. and looks the position up again to see the count.\n\n"
+                "Needs your AtomicDB sign-in (AtomicDB tab, Options).")
+        self.btn_fill = ttk.Button(top, text="▶  Fill in mate counts", style="Accent.TButton", command=self.fill_toggle)
+        self.btn_fill.grid(row=0, column=3, sticky="e")
+        Tooltip(self.btn_fill, "Start on the position on the board. Nothing is sent before you say so.")
+        steps = ttk.Frame(tab)
+        steps.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.fill_step_lbls = []
+        for i, name in enumerate(self.FILL_STEPS):
+            lb = ttk.Label(steps, text=f"○ {i + 1}  {name}", style="StepTodo.TLabel")
+            lb.pack(side="left", padx=(0, 18))
+            self.fill_step_lbls.append(lb)
+        self.fill_bar = ttk.Progressbar(tab, maximum=1, value=0)
+        self.fill_bar.grid(row=2, column=0, sticky="ew", pady=(6, 2))
+        st = ttk.Frame(tab)
+        st.grid(row=3, column=0, sticky="ew")
+        st.columnconfigure(0, weight=1)
+        self.v_fill = tk.StringVar(value="Not running.")
+        ttk.Label(st, textvariable=self.v_fill, style="Stat.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(st, text="Copy log", command=self._fill_copy).grid(row=0, column=1, sticky="e", padx=(0, 4))
+        ttk.Button(st, text="Clear", command=self._fill_clear).grid(row=0, column=2, sticky="e")
+        box, self.fill_log = self._text_box(tab, 3)
+        box.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+        self._fill_steps(None)
+        self._fill_pos_tick()
+
+    def _fill_steps(self, now, done_all=False):
+        """Marks the stages: those before `now` (1-5) done, `now` under way, the rest to come."""
+        for i, lb in enumerate(self.fill_step_lbls, 1):
+            name = self.FILL_STEPS[i - 1]
+            if done_all or (now is not None and i < now):
+                lb.configure(text=f"✓ {i}  {name}", style="StepDone.TLabel")
+            elif now == i:
+                lb.configure(text=f"▸ {i}  {name}", style="StepNow.TLabel")
+            else:
+                lb.configure(text=f"○ {i}  {name}", style="StepTodo.TLabel")
+
+    def _fill_pos_tick(self):
+        job = self.fill_job
+        try:
+            fen = job.fen if (job is not None and job.is_alive()) else self.current_fen()
+            if self.v_fill_pos.get() != fen:
+                self.v_fill_pos.set(fen)
+        except Exception:
+            pass
+        self.root.after(700, self._fill_pos_tick)
+
+    def _fill_write(self, text, tag=None):
+        t = self.fill_log
+        t.configure(state="normal")
+        t.insert("end", text + "\n", (tag,) if tag else ())
+        t.see("end")
+        t.configure(state="disabled")
+
+    def _fill_clear(self):
+        self.fill_log.configure(state="normal")
+        self.fill_log.delete("1.0", "end")
+        self.fill_log.configure(state="disabled")
+
+    def _fill_copy(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.fill_log.get("1.0", "end").strip())
+        self.set_status("Mate counts log copied to the clipboard.")
 
     def _share_opts_toggled(self):
         if self.v_adb_opts.get():
@@ -6913,7 +7010,7 @@ class App:
             self.v_fill.set("Stopping...")
             return
         if not (self.adb_user and self.adb_pass):
-            messagebox.showinfo(APP_NAME, "Sign in to AtomicDB first (Options, in this tab).")
+            messagebox.showinfo(APP_NAME, "Sign in to AtomicDB first (AtomicDB tab, Options).")
             return
         exe = self.exe()
         if not exe or not os.path.isfile(exe):
@@ -6924,21 +7021,31 @@ class App:
                                              "Replace provari.exe with the latest build.")
             return
         fen = self.current_fen()
-        self.write_log("")
-        self.write_log(f"Filling in AtomicDB's mate counts:  {fen}", "head")
+        if self.fill_log.get("1.0", "end").strip():
+            self._fill_write("")
+        self._fill_write(f"{time.strftime('%b %d %H:%M')}  Filling in AtomicDB's mate counts:  {fen}", "head")
         try:
             most = self._int(self.v_adb_max, "Most waiting at once", 1)
         except ValueError:
             most = 1000
         self.fill_job = FillJob(self.fill_q, self._adb_client(), exe, fen, max_waiting=most, pace=REQUEST_PACE)
         self.fill_job.start()
-        self.btn_fill.configure(text="Stop")
+        self.btn_fill.configure(text="■  Stop", style="TButton")
         self.v_fill.set("Starting...")
+        self.v_fill_pos.set(fen)
+        self.fill_bar.configure(maximum=1, value=0)
+        self._fill_steps(1)
 
     def _fill_event(self, ev):
         job = self.fill_job
         if "log" in ev:
-            self.write_log(ev["log"], ev.get("tag"))
+            self._fill_write(ev["log"], ev.get("tag"))
+        if "step" in ev:
+            self._fill_steps(ev["step"])
+            self.fill_bar.configure(maximum=1, value=0)
+        if "bar" in ev:
+            done, total = ev["bar"]
+            self.fill_bar.configure(maximum=max(1, total), value=min(done, total))
         if "phase" in ev:
             self.v_fill.set(ev["phase"])
         if "confirm" in ev and job is not None:
@@ -6951,9 +7058,12 @@ class App:
             job.answered.set()
         if "done" in ev:
             self.v_fill.set(ev["done"])
-            self.btn_fill.configure(text="Fill in mate counts")
+            self.btn_fill.configure(text="▶  Fill in mate counts", style="Accent.TButton")
+            if ev.get("ok"):
+                self._fill_steps(None, done_all=True)
+                self.fill_bar.configure(maximum=1, value=1)
             if ev.get("warn"):
-                self.write_log(f"Fill in mate counts: {ev['done']}.", "warn")
+                self._fill_write(f"{ev['done']}.", "err")
 
     def queue_add_current(self):
         self._queue_add([self.current_fen()])
